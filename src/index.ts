@@ -1,82 +1,46 @@
 import * as core from "@actions/core";
 import { context } from "@actions/github";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { loadConfig, normalizeModel, resolveProviderApiKey } from "./config.js";
-import { loadRepoConfig, type RepoConfig } from "./config/repoConfig.js";
+import { loadRepoConfig } from "./config/repoConfig.js";
 import { parseContext } from "./github/context.js";
-import {
-  detectMode,
-  isReviewRequest,
-  isReviewAndFixRequest,
-  isResumeRequest,
-} from "./modes/detector.js";
+import { detectMode, isReviewRequest, isReviewAndFixRequest } from "./modes/detector.js";
 import { finalizeTriageRun, runTriageCheck, type TriageHandoff } from "./modes/triage.js";
-import { resolveToken } from "./github/auth.js";
+import { resolveToken, resolveTokenLogin } from "./github/auth.js";
+import { buildCiFixInstruction, loadCiFailureInfo } from "./github/ciFailure.js";
 import { makeOctokit, githubServerUrl, type Octokit } from "./github/client.js";
-import { forkRunAllowed } from "./github/fork.js";
-import { checkActorPermission } from "./github/validation/permissions.js";
-import { checkActorIsHuman } from "./github/validation/actor.js";
-import { extractInstruction } from "./github/validation/trigger.js";
+import { checkContainsTrigger, extractInstruction } from "./github/validation/trigger.js";
 import {
   addEyesReaction,
   createTrackingComment,
   findTrackingComment,
   updateTrackingComment,
   renderTrackingBody,
+  type TrackingAuthor,
   type TrackingState,
 } from "./github/comments.js";
 import { fetchThread, type ThreadInfo } from "./github/thread.js";
-import { parseMemory, appendTurn, buildMemoryContext, type MemoryTurn } from "./github/memory.js";
-import { createModel } from "./agent/model.js";
-import { buildAgent, type BuildAgentOptions } from "./agent/createAgent.js";
-import {
-  buildSystemPrompt,
-  buildUserMessage,
-  buildReviewSystemPrompt,
-  buildReviewUserMessage,
-} from "./agent/prompt.js";
-import {
-  runAgentStream,
-  type StreamActivity,
-  type TodoItem,
-  type BudgetOptions,
-} from "./agent/stream.js";
-import { loadMcpTools } from "./agent/mcp.js";
-import { estimateCostUsd } from "./agent/cost.js";
-import {
-  checkoutPrHead,
-  checkoutIssueBranchIfExists,
-  buildRunBranchSuffix,
-  generateBranchName,
-  getCurrentBranch,
-  landChanges,
-  resolveBotIdentity,
-  listChangedFiles,
-  stripCheckoutCredentials,
-  type LandResult,
-} from "./github/ops.js";
-import { assertPublishableChanges } from "./github/protectedPaths.js";
-import { landChangesVerified } from "./github/graphqlCommit.js";
-import {
-  applyReviewSuggestions,
-  fetchPrFiles,
-  parseFindings,
-  postReview,
-  REVIEW_FINDINGS_FILE,
-} from "./github/review.js";
+import { parseMemory, type MemoryTurn } from "./github/memory.js";
+import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
+import { createModel, requireProviderId } from "./agent/model.js";
+import { loadMcpTools, type McpHandle } from "./agent/mcp.js";
+import { prepareDockerImage } from "./agent/shellExec.js";
+import { buildRunBranchSuffix, deleteProposedBranches } from "./github/ops.js";
+import { runImplement } from "./flows/implement.js";
+import { assertShellIsolation } from "./flows/shared.js";
+import { runReview } from "./flows/review.js";
+import { smokeCheck } from "./smoke.js";
+import { listenForCancellation } from "./cancellation.js";
+import { authorizeRun } from "./gate.js";
 import { buildFailureRecord, emitOutputs } from "./outputs.js";
-import type { Config, GitHubContext, Mode, RunRecord, TokenUsage } from "./types.js";
+import type { GitHubContext, Mode, RunRecord } from "./types.js";
+import { errorMessage } from "./errors.js";
 
 function runUrl(ctx: GitHubContext): string {
   return `${githubServerUrl()}/${ctx.owner}/${ctx.repo}/actions/runs/${process.env.GITHUB_RUN_ID ?? ""}`;
-}
-
-/** Append an optional repo-supplied system prompt to the base one. */
-function systemPromptFor(base: string, repo: RepoConfig): string {
-  return repo.systemPrompt ? `${base}\n\n${repo.systemPrompt}` : base;
 }
 
 /** When the event is a PR comment, the payload lacks head/base repo info; fetch it. */
@@ -91,6 +55,7 @@ async function resolvePrRefs(octokit: Octokit, ctx: GitHubContext): Promise<void
     ctx.prHeadRepoFullName = pr.head.repo?.full_name ?? undefined;
     ctx.prBaseRepoFullName = pr.base.repo?.full_name ?? undefined;
     ctx.prHeadRef = pr.head.ref;
+    ctx.prBaseRef = pr.base.ref;
   } catch {
     // Leave fork status undetermined; fork gating treats PRs as untrusted then.
   }
@@ -100,9 +65,10 @@ async function resolvePrRefs(octokit: Octokit, ctx: GitHubContext): Promise<void
 async function getOrCreateComment(
   octokit: Octokit,
   ctx: GitHubContext,
+  author: TrackingAuthor,
   body: string,
 ): Promise<number | undefined> {
-  const existing = await findTrackingComment(octokit, ctx);
+  const existing = await findTrackingComment(octokit, ctx, author);
   return upsertComment(octokit, ctx, existing?.id, body);
 }
 
@@ -120,61 +86,12 @@ async function upsertComment(
   return createTrackingComment(octokit, ctx, body);
 }
 
-/** Build the budget ceiling for the agent stream, or undefined when uncapped. */
-function budgetFrom(config: Config): BudgetOptions | undefined {
-  if (config.maxCostUsd == null && config.maxTotalTokens == null) return undefined;
-  return {
-    model: config.model,
-    maxCostUsd: config.maxCostUsd,
-    maxTotalTokens: config.maxTotalTokens,
-  };
-}
-
-/** The run-level wall-clock cap in milliseconds, or undefined when uncapped. */
-function maxRuntimeMsFrom(config: Config): number | undefined {
-  return config.maxRuntimeMinutes != null ? config.maxRuntimeMinutes * 60_000 : undefined;
-}
-
-/**
- * Construct the model + agent from the (bundled) code paths without any network
- * calls. CI runs `DEEP_AGENT_SMOKE=1 node dist/index.js` to prove the bundle can
- * actually load the provider packages — a failure here is the dynamic-import
- * bundling bug that source-run tests cannot catch. (Importing model.ts also
- * forces every provider package to be bundled.)
- */
-async function smokeCheck(): Promise<void> {
-  const anthropic = createModel({
-    provider: "anthropic",
-    model: "claude-sonnet-5",
-    apiKey: "smoke",
-  });
-  const openai = createModel({ provider: "openai", model: "gpt-5", apiKey: "smoke" });
-  const google = createModel({ provider: "google", model: "gemini-2.5-pro", apiKey: "smoke" });
-  const openrouter = createModel({
-    provider: "openrouter",
-    model: "openai/gpt-4o",
-    apiKey: "smoke",
-  });
-  const agent = buildAgent({
-    model: anthropic,
-    rootDir: process.cwd(),
-    mode: "implement",
-    systemPrompt: "smoke",
-    allowedCommands: ["echo"],
-    deniedCommands: [],
-    shellTimeoutSeconds: 5,
-    toolCallRecord: [],
-  });
-  core.info(
-    `smoke ok: ${[anthropic, openai, google, openrouter].map((m) => m.constructor.name).join(",")} stream=${typeof agent.stream}`,
-  );
-}
-
 async function run(): Promise<void> {
   if (process.env.DEEP_AGENT_SMOKE === "1") {
-    await smokeCheck();
+    smokeCheck();
     return;
   }
+  const cancelSignal = listenForCancellation();
 
   const ctx = parseContext({
     eventName: context.eventName,
@@ -192,18 +109,25 @@ async function run(): Promise<void> {
     status: "skipped",
     mode: "noop",
     model: config.model,
+    task: config.task?.id,
     plan: [],
     toolCalls: [],
     filesChanged: [],
   };
 
   // P0-1: route the event.
+  core.startGroup("Route event");
   const modeDetected = detectMode(ctx, {
     triggerPhrase: config.triggerPhrase,
     prompt: config.prompt,
+    task: config.task?.id,
     autoRunLabel: config.autoRunLabel,
     autoRunAssignee: config.autoRunAssignee,
+    autoReviewOn: config.autoReviewOn,
   });
+  core.debug(
+    `event=${ctx.eventName} action=${ctx.eventAction ?? ""} modeDetected=${modeDetected} isPR=${ctx.isPR}`,
+  );
   // A new issue with no trigger phrase is otherwise a silent no-op; when
   // enabled, triage gets one shot at classifying it (open a PR, request a
   // review, ask for clarification, add labels) before we give up on it.
@@ -216,6 +140,13 @@ async function run(): Promise<void> {
     (ctx.eventName === "issues" || (ctx.eventName === "issue_comment" && !ctx.isPR))
   ) {
     triageHandoff = await runTriageCheck({ ctx, config });
+  }
+  core.endGroup();
+
+  if (ctx.eventName === "pull_request" && ctx.eventAction === "closed") {
+    await cleanUpClosedPr(ctx);
+    await emitOutputs(record);
+    return;
   }
 
   if (modeDetected === "noop" && !triageHandoff) {
@@ -238,29 +169,28 @@ async function run(): Promise<void> {
     ((config.autoRunLabel && ctx.eventLabel === config.autoRunLabel) ||
       (config.autoRunAssignee && ctx.eventAssignee === config.autoRunAssignee));
 
-  // P0-2: resolve the instruction.
-  const instruction =
+  const isAutoReview =
+    ctx.eventName === "pull_request" &&
+    Boolean(ctx.eventAction && config.autoReviewOn.includes(ctx.eventAction)) &&
+    !checkContainsTrigger(ctx.triggerText, config.triggerPhrase);
+
+  // P0-2: resolve the base instruction (CI log enrichment happens after auth).
+  let instruction =
     triageHandoff?.instruction ||
     config.prompt?.trim() ||
     extractInstruction(ctx.triggerText, config.triggerPhrase) ||
-    (isAutoRun ? (config.autoRunDefaultInstruction ?? "") : "");
-  record.instruction = instruction;
+    config.task?.defaultInstruction ||
+    (isAutoRun ? (config.autoRunDefaultInstruction ?? "") : "") ||
+    (isAutoReview ? "review this pull request" : "");
   if (!instruction) {
     core.info("Trigger matched but no instruction text was provided; exiting.");
     await emitOutputs(record);
     return;
   }
 
-  // Refine to review mode when a PR mention asks for a review (or triage
-  // decided this issue is actually a PR asking for one). "review and fix"
-  // "review and fix" additionally applies the review's own single-line
-  // suggestions and lands them as a commit.
-  const mode: Mode = ctx.isPR && isReviewRequest(instruction) ? "review" : "agent";
-  record.mode = mode;
-  const applyFixes = mode === "review" && isReviewAndFixRequest(instruction);
-
   // P0-12: mint a scoped, short-lived token — reuse triage's if it already
   // minted one (it already ran the same auth checks below for this actor).
+  core.startGroup("Authorize");
   const tokenResult =
     triageHandoff?.tokenResult ??
     (await resolveToken({
@@ -270,128 +200,168 @@ async function run(): Promise<void> {
       privateKey: core.getInput("app_private_key") || process.env.APP_PRIVATE_KEY,
       githubToken: core.getInput("github_token") || process.env.GITHUB_TOKEN,
     }));
+  core.debug(`tokenSource=${tokenResult.source}`);
   const octokit = makeOctokit(tokenResult.token);
+  // Only comments written by this identity can be the sticky tracking comment.
+  const author: TrackingAuthor = {
+    login: tokenResult.login ?? (await resolveTokenLogin(octokit, tokenResult)),
+  };
 
   await resolvePrRefs(octokit, ctx);
 
-  // P0-4: fork-PR secret protection (before any agent execution).
-  const fork = forkRunAllowed(ctx, config.forkAllowLabel);
-  if (!fork.allowed) {
-    await refuse(octokit, ctx, record, fork.reason!);
+  // P0-3/P0-4: authorize before anything reads outside data on the run's behalf.
+  const gate = await authorizeRun({ octokit, ctx, config, triageHandoff: Boolean(triageHandoff) });
+  if (gate.kind === "refuse") {
+    core.endGroup();
+    await refuse(octokit, ctx, author, record, gate.reason);
     return;
   }
-
-  // P0-3: authorization — independent checks run together. Ignore bots
-  // silently. Skipped for a triage handoff: runTriageCheck already verified
-  // this exact actor/repo pass the same checks moments ago.
-  if (!triageHandoff) {
-    const [human, perm] = await Promise.all([
-      checkActorIsHuman(octokit, ctx.actor),
-      checkActorPermission(octokit, {
-        owner: ctx.owner,
-        repo: ctx.repo,
-        username: ctx.actor,
-        allowed: config.allowedPermissions,
-      }),
-    ]);
-    if (!human.ok) {
-      core.info(`Ignoring non-human actor: ${human.reason}`);
-      record.status = "refused";
-      await emitOutputs(record);
-      return;
-    }
-    if (!perm.ok) {
-      await refuse(octokit, ctx, record, perm.reason!);
-      return;
-    }
+  if (gate.kind === "ignore") {
+    core.info(`Ignoring non-human actor: ${gate.reason}`);
+    record.status = "refused";
+    core.endGroup();
+    await emitOutputs(record);
+    return;
   }
+  if (gate.note) core.warning(gate.note);
+  if (gate.forceApproval) config = { ...config, requirePushApproval: true };
+
+  // workflow_run CI-fix: enrich the instruction with the failed jobs' logs.
+  if (ctx.eventName === "workflow_run") {
+    const failure = await loadCiFailureInfo(octokit, ctx);
+    if (failure) instruction = buildCiFixInstruction(instruction, failure);
+  }
+
+  record.instruction = instruction;
+
+  // Refine to review mode when a PR mention asks for a review (or triage
+  // decided this issue is actually a PR asking for one). "review and fix"
+  // additionally applies the review's own single-line suggestions and lands
+  // them as a commit.
+  const mode: Mode = ctx.isPR && isReviewRequest(instruction) ? "review" : "agent";
+  record.mode = mode;
+  const applyFixes = mode === "review" && isReviewAndFixRequest(instruction);
+  core.endGroup();
 
   const url = runUrl(ctx);
   const branchSuffix = buildRunBranchSuffix();
 
-  // P0-5 + M2: acknowledge, find the existing tracking comment, and load any MCP
-  // tools — all independent, so run them together. We find (not yet upsert) the
-  // comment first so prior thread memory is read before we overwrite it. A
-  // triage handoff is guaranteed to have none yet (runTriageCheck only hands
-  // off when its own lookup found none), so skip re-fetching it.
-  const [, thread, mcp] = await Promise.all([
-    addEyesReaction(octokit, ctx),
-    triageHandoff ? Promise.resolve<ThreadInfo>({}) : fetchThread(octokit, ctx),
-    loadMcpTools(config.mcpConfig),
-  ]);
-  const existingComment = thread.trackingComment;
-  const threadContext = thread.context;
+  let mcp: McpHandle | undefined;
+  const artifactDir = mkdtempSync(
+    join(process.env.RUNNER_TEMP || tmpdir(), "deep-agent-artifacts-"),
+  );
 
-  // Cross-run memory: parse the prior turns once, then route the working,
-  // progress, success, and failure renders through a closure that re-embeds the
-  // memory block by default. Only the final success render overrides `memory`
-  // (to append the new turn). (The pre-authorization `refuse()` path renders
-  // before this point and intentionally does not preserve memory.)
-  const priorMemory = parseMemory(existingComment?.body);
+  let commentId: number | undefined;
+  // (The pre-authorization `refuse()` path renders before this point and
+  // intentionally does not preserve memory.)
+  let priorMemory: MemoryTurn[] = [];
   const renderBody = (state: TrackingState): string =>
     renderTrackingBody({ ...state, memory: state.memory ?? priorMemory });
 
-  const commentId = await upsertComment(
-    octokit,
-    ctx,
-    existingComment?.id,
-    renderBody({ status: "working", instruction, runUrl: url }),
-  );
-
   try {
+    core.startGroup("Prepare run");
+    // P0-5: acknowledge and find the existing tracking comment. We find (not yet
+    // upsert) the comment first so prior thread memory is read before we overwrite
+    // it. A triage handoff is guaranteed to have none yet (runTriageCheck only
+    // hands off when its own lookup found none), so skip re-fetching it.
+    const [, thread] = await Promise.all([
+      addEyesReaction(octokit, ctx),
+      triageHandoff ? Promise.resolve<ThreadInfo>({}) : fetchThread(octokit, ctx, author),
+    ]);
+    priorMemory = parseMemory(thread.trackingComment?.body);
+    commentId = await upsertComment(
+      octokit,
+      ctx,
+      thread.trackingComment?.id,
+      renderBody({ status: "working", instruction, runUrl: url }),
+    );
+
+    // M2: only implement mode has a shell or MCP tools. Started inside the `try` so
+    // the `finally` closes them, and nothing can leave a server keeping the action
+    // alive. The isolation check comes first: stdio servers start on the same host.
+    if (mode === "agent") {
+      assertShellIsolation(config, ctx);
+      const docker = config.shellSandbox === "docker" ? config.shellSandboxImage : undefined;
+      if (docker) await prepareDockerImage(docker);
+      mcp = await loadMcpTools(
+        config.mcpConfig,
+        docker
+          ? { image: docker, network: config.mcpSandboxNetwork, workspace: rootDir }
+          : undefined,
+        { optional: config.mcpOptional },
+      );
+    }
+
     const apiKey = resolveProviderApiKey();
     const modelFor = (modelSpec: string) => {
       const { provider, name } = normalizeModel(modelSpec);
-      return createModel({ provider, model: name, apiKey, baseUrl: config.baseUrl });
+      return createModel({
+        provider: requireProviderId(provider),
+        model: name,
+        apiKey,
+        baseUrl: config.baseUrl,
+      });
     };
-    const model = modelFor(config.model);
-
-    if (mode === "review") {
-      await runReview({
-        octokit,
-        ctx,
-        rootDir,
-        token: tokenResult.token,
-        tokenSource: tokenResult.source,
-        appSlug: tokenResult.appSlug,
-        applyFixes,
-        model,
-        modelFor,
-        instruction,
-        repoConfig,
-        config,
-        record,
-        commentId,
-        url,
-        branchSuffix,
-        mcpTools: mcp.tools,
-        renderBody,
-        priorMemory,
-        threadContext,
-      });
-    } else {
-      await runImplement({
-        octokit,
-        ctx,
-        rootDir,
-        token: tokenResult.token,
-        tokenSource: tokenResult.source,
-        appSlug: tokenResult.appSlug,
-        model,
-        modelFor,
-        instruction,
-        repoConfig,
-        config,
-        record,
-        commentId,
-        url,
-        branchSuffix,
-        mcpTools: mcp.tools,
-        renderBody,
-        priorMemory,
-        threadContext,
-      });
+    // Prefer the primary model; if construction fails and a fallback is
+    // configured, swap once and continue (keeps multi-provider workflows resilient).
+    let activeModelSpec = config.model;
+    let activeModel: BaseChatModel;
+    try {
+      activeModel = modelFor(activeModelSpec);
+    } catch (err) {
+      if (!config.fallbackModel) throw err;
+      core.warning(
+        `Primary model ${activeModelSpec} failed to initialize (${errorMessage(err)}); falling back to ${config.fallbackModel}.`,
+      );
+      activeModelSpec = config.fallbackModel;
+      activeModel = modelFor(activeModelSpec);
+      record.model = activeModelSpec;
     }
+    // Also keep the fallback ready for mid-run failures of the primary.
+    let fallbackModel: BaseChatModel | undefined;
+    if (config.fallbackModel && activeModelSpec !== config.fallbackModel) {
+      try {
+        fallbackModel = modelFor(config.fallbackModel);
+      } catch (err) {
+        core.warning(
+          `Fallback model ${config.fallbackModel} failed to initialize (${errorMessage(err)}); continuing without it.`,
+        );
+      }
+    }
+    core.debug(`mode=${mode} model=${activeModelSpec} applyFixes=${applyFixes}`);
+    core.endGroup();
+
+    const flow = {
+      octokit,
+      ctx,
+      rootDir,
+      token: tokenResult.token,
+      tokenSource: tokenResult.source,
+      appSlug: tokenResult.appSlug,
+      model: activeModel,
+      fallbackModel,
+      modelFor,
+      instruction,
+      repoConfig,
+      config,
+      record,
+      commentId,
+      url,
+      branchSuffix,
+      mcpTools: mcp?.tools ?? [],
+      renderBody,
+      priorMemory,
+      threadContext: thread.context,
+      artifactDir,
+      cancelSignal,
+      author,
+    };
+
+    core.startGroup(mode === "review" ? "Review" : "Implement");
+    if (mode === "review") await runReview({ ...flow, applyFixes });
+    else await runImplement(flow);
+    core.endGroup();
+
     if (triageHandoff) {
       await finalizeTriageRun({
         octokit,
@@ -402,8 +372,10 @@ async function run(): Promise<void> {
     }
     await emitOutputs(record);
   } catch (err) {
+    // Close any open log group from prepare/implement/review.
+    core.endGroup();
     // P0-11: clean failure with an actionable comment.
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     record.status = "failed";
     record.error = message;
     if (triageHandoff) {
@@ -421,6 +393,9 @@ async function run(): Promise<void> {
           instruction,
           todos: record.plan,
           summary: record.summary,
+          prUrl: record.prUrl,
+          branch: record.branch,
+          approvalPending: record.approvalPending,
           tokens: record.tokens,
           costUsd: record.costUsd,
           error: message,
@@ -431,428 +406,41 @@ async function run(): Promise<void> {
     await emitOutputs(record);
     core.setFailed(`Deep Agent run failed: ${message}`);
   } finally {
-    await mcp.close().catch(() => {});
-  }
-}
-
-interface FlowParams {
-  octokit: Octokit;
-  ctx: GitHubContext;
-  rootDir: string;
-  token: string;
-  tokenSource: "app" | "github_token";
-  model: Parameters<typeof buildAgent>[0]["model"];
-  /** Static-provider model factory for configured specialist overrides. */
-  modelFor: (modelSpec: string) => Parameters<typeof buildAgent>[0]["model"];
-  instruction: string;
-  repoConfig: RepoConfig;
-  config: Config;
-  record: RunRecord;
-  commentId: number | undefined;
-  url: string;
-  mcpTools: Extract<BuildAgentOptions, { mode: "implement" }>["extraTools"];
-  /** Renders a tracking-comment body, re-embedding the thread memory block. */
-  renderBody: (state: TrackingState) => string;
-  /** Prior turns on this thread, fed back as context and appended to on success. */
-  priorMemory: MemoryTurn[];
-  /** Issue/PR title, description, and prior human comments, rendered for the agent's prompt. */
-  threadContext?: string;
-  /** Suffix used for run-scoped branch names (e.g. a bare dispatch, or a proposed-branch run). */
-  branchSuffix: string;
-  /** The GitHub App slug, when authenticated via an App (used for commit identity). */
-  appSlug?: string;
-}
-
-/** The progress-mirror callback shared by both flows: reflect the plan into the tracking comment. */
-function mirrorProgress(p: FlowParams): (todos: TodoItem[]) => Promise<void> {
-  return async (todos) => {
-    p.record.plan = todos;
-    if (p.commentId != null) {
-      await updateTrackingComment(
-        p.octokit,
-        p.ctx,
-        p.commentId,
-        p.renderBody({ status: "working", instruction: p.instruction, todos, runUrl: p.url }),
-      );
-    }
-  };
-}
-
-/** Record typed activity and occasionally mirror the latest event to GitHub. */
-function mirrorActivity(p: FlowParams): (activity: StreamActivity) => Promise<void> {
-  let lastMirrorAt = 0;
-  return async (activity) => {
-    p.record.activities ??= [];
-    p.record.activities.push(activity);
-    const now = Date.now();
-    if (p.commentId == null || now - lastMirrorAt < p.config.commentDebounceMs) return;
-    lastMirrorAt = now;
-    await updateTrackingComment(
-      p.octokit,
-      p.ctx,
-      p.commentId,
-      p.renderBody({
-        status: "working",
-        instruction: p.instruction,
-        todos: p.record.plan,
-        activity,
-        runUrl: p.url,
-      }),
-    );
-  };
-}
-
-/** Fail fast, before any expensive work, when verified_commits can't be honored. */
-function assertVerifiedCommitsAuth(config: Config, tokenSource: "app" | "github_token"): void {
-  if (config.verifiedCommits && tokenSource !== "app") {
-    throw new Error(
-      "verified_commits is enabled but no GitHub App auth is configured (app_id + app_private_key); " +
-        "refusing to fall back to unsigned commits.",
-    );
-  }
-}
-
-/** Land the working tree's changes via the verified (GraphQL) or plain-git path, per config. */
-async function landChangesForRun(
-  p: FlowParams,
-  args: {
-    isPRMode: boolean;
-    instruction: string;
-    branchSuffix: string;
-    requireApproval: boolean;
-    continuingBranch?: boolean;
-    baseBranch?: string;
-  },
-): Promise<LandResult> {
-  assertPublishableChanges(listChangedFiles(p.rootDir), p.config.protectedPaths);
-  if (p.config.verifiedCommits) {
-    return landChangesVerified({ octokit: p.octokit, ctx: p.ctx, rootDir: p.rootDir, ...args });
-  }
-  const identity = await resolveBotIdentity(p.octokit, p.appSlug);
-  return landChanges({
-    octokit: p.octokit,
-    ctx: p.ctx,
-    rootDir: p.rootDir,
-    token: p.token,
-    identity,
-    ...args,
-  });
-}
-
-/** Agent (implement) flow: edit files, then branch/PR or push (with optional approval gate). */
-async function runImplement(p: FlowParams): Promise<void> {
-  const {
-    octokit,
-    ctx,
-    rootDir,
-    model,
-    instruction,
-    repoConfig,
-    config,
-    record,
-    commentId,
-    url,
-    branchSuffix,
-  } = p;
-  const isPRMode = ctx.isPR;
-
-  // Fail fast (before spending an agent run) rather than silently falling
-  // back to unsigned commits when verified_commits is requested without App auth.
-  assertVerifiedCommitsAuth(config, p.tokenSource);
-  stripCheckoutCredentials(rootDir, `${githubServerUrl()}/${ctx.owner}/${ctx.repo}.git`);
-
-  // PR mode: switch to the PR head so the agent edits the right branch.
-  if (isPRMode && ctx.prHeadRef) {
-    checkoutPrHead(rootDir, p.token, ctx.owner, ctx.repo, ctx.prHeadRef);
-  }
-
-  // Issue/dispatch mode: capture the true default branch before any checkout,
-  // then continue on the issue's existing deep-agent branch if a prior
-  // mention already created one, so this run extends the same branch/PR
-  // instead of opening a new one.
-  let baseBranch: string | undefined;
-  let continuingBranch = false;
-  if (!isPRMode) {
-    baseBranch = getCurrentBranch(rootDir);
-    if (ctx.entityNumber != null) {
-      const branch = generateBranchName(ctx, branchSuffix);
-      continuingBranch = checkoutIssueBranchIfExists(rootDir, p.token, ctx.owner, ctx.repo, branch);
-    }
-  }
-
-  const agent = buildAgent({
-    model,
-    modelSpec: config.model,
-    rootDir,
-    mode: "implement",
-    systemPrompt: systemPromptFor(buildSystemPrompt(ctx, { isPRMode }), repoConfig),
-    harnessProfile: config.harnessProfile,
-    filesystemPermissions: config.filesystemPermissions,
-    allowedCommands: config.allowedCommands,
-    deniedCommands: config.deniedCommands,
-    shellTimeoutSeconds: config.shellTimeoutSeconds,
-    toolCallRecord: record.toolCalls,
-    extraTools: p.mcpTools,
-    subagents: config.subagents,
-    subagentModelFor: p.modelFor,
-  });
-
-  // "continue"/"resume" seeds the prior turn's incomplete todo list directly
-  // into the agent's initial state (the deepagents harness accepts `todos` as
-  // part of the input), so the plan picks up where it left off instead of
-  // starting over.
-  const resume = isResumeRequest(instruction);
-  const resumeTodos = resume ? p.priorMemory.at(-1)?.openTodos : undefined;
-
-  const result = await runAgentStream(
-    agent,
-    {
-      messages: [
-        {
-          role: "user",
-          content: buildUserMessage(
-            instruction,
-            ctx,
-            buildMemoryContext(p.priorMemory, { resume }),
-            p.threadContext,
-          ),
-        },
-      ],
-      ...(resumeTodos?.length ? { todos: resumeTodos } : {}),
-    },
-    {
-      threadId: `${ctx.owner}/${ctx.repo}#${ctx.entityNumber ?? "dispatch"}`,
-      debounceMs: config.commentDebounceMs,
-      onProgress: mirrorProgress(p),
-      onActivity: mirrorActivity(p),
-      budget: budgetFrom(config),
-      maxRuntimeMs: maxRuntimeMsFrom(config),
-      recursionLimit: config.recursionLimit,
-      maxRepeatedToolCalls: config.maxRepeatedToolCalls,
-    },
-  );
-  applyUsage(record, config.model, result.tokens);
-  record.plan = result.todos;
-  record.summary = result.summary;
-  record.stopReason = result.stopped;
-  record.stopDetail = result.stopDetail;
-  record.activities = result.activities;
-
-  // P0-7 + M4: commit + open PR / push, gated by approval when configured. A
-  // budget or runtime stop forces the approval path so partial work lands as a
-  // draft for review rather than directly on a branch.
-  const requireApproval = config.requirePushApproval || record.stopReason != null;
-  const land = await landChangesForRun(p, {
-    isPRMode,
-    instruction,
-    branchSuffix,
-    requireApproval,
-    continuingBranch,
-    baseBranch,
-  });
-  record.filesChanged = land.filesChanged;
-  record.branch = land.branch;
-  record.prUrl = land.prUrl;
-  record.approvalPending = land.approvalPending;
-  record.status = "success";
-
-  if (commentId != null) {
-    await updateTrackingComment(
-      octokit,
-      ctx,
-      commentId,
-      p.renderBody({
-        status: record.status,
-        instruction,
-        todos: record.plan,
-        summary: record.summary,
-        prUrl: record.prUrl,
-        branch: record.branch,
-        approvalPending: record.approvalPending,
-        stopReason: record.stopReason,
-        stopDetail: record.stopDetail,
-        activity: record.activities?.at(-1),
-        tokens: record.tokens,
-        costUsd: record.costUsd,
-        runUrl: url,
-        memory: appendTurn(p.priorMemory, {
-          instruction,
-          summary: record.summary ?? "",
-          prUrl: record.prUrl,
-          openTodos: record.plan,
-        }),
-      }),
-    );
+    await mcp?.close().catch(() => {});
+    rmSync(artifactDir, { recursive: true, force: true });
   }
 }
 
 /**
- * Review flow (M3): review the PR diff and post inline comments; no edits.
- * When `applyFixes` is set by a "review and fix" mention, findings with a clean single-line `suggestion` are
- * also applied directly to the files and landed as a commit before the
- * review is posted — findings without one still surface as comments.
+ * A closed PR no longer needs the proposed branches earlier runs pushed for it.
+ * Only the action's own `deep-agent/proposed/<n>-*` namespace is touched; a
+ * failure (e.g. a fork PR's read-only token) is a warning, never a failed job.
  */
-async function runReview(p: FlowParams & { applyFixes: boolean }): Promise<void> {
-  const { octokit, ctx, rootDir, model, instruction, repoConfig, config, record, commentId, url } =
-    p;
-
-  if (p.applyFixes) {
-    assertVerifiedCommitsAuth(config, p.tokenSource);
-  }
-
-  // Check out the PR head so the agent reads the proposed code (not the base
-  // branch actions/checkout left), keeping its line numbers aligned to the diff.
-  if (ctx.prHeadRef) {
-    checkoutPrHead(rootDir, p.token, ctx.owner, ctx.repo, ctx.prHeadRef);
-  }
-
-  const files = await fetchPrFiles(octokit, ctx);
-  const reviewOutputDir = mkdtempSync(join(tmpdir(), "deep-agent-review-"));
-  let result;
+async function cleanUpClosedPr(ctx: GitHubContext): Promise<void> {
   try {
-    const agent = buildAgent({
-      model,
-      modelSpec: config.model,
-      rootDir,
-      mode: "review",
-      reviewOutputDir,
-      systemPrompt: systemPromptFor(buildReviewSystemPrompt(ctx), repoConfig),
-      harnessProfile: config.harnessProfile,
-      filesystemPermissions: config.filesystemPermissions,
-      allowedCommands: config.allowedCommands,
-      deniedCommands: config.deniedCommands,
-      shellTimeoutSeconds: config.shellTimeoutSeconds,
-      toolCallRecord: record.toolCalls,
+    const { token } = await resolveToken({
+      owner: ctx.owner,
+      repo: ctx.repo,
+      appId: core.getInput("app_id") || process.env.APP_ID,
+      privateKey: core.getInput("app_private_key") || process.env.APP_PRIVATE_KEY,
+      githubToken: core.getInput("github_token") || process.env.GITHUB_TOKEN,
     });
-
-    result = await runAgentStream(
-      agent,
-      {
-        messages: [
-          {
-            role: "user",
-            content: buildReviewUserMessage(
-              instruction,
-              files,
-              buildMemoryContext(p.priorMemory),
-              p.threadContext,
-            ),
-          },
-        ],
-      },
-      {
-        threadId: `${ctx.owner}/${ctx.repo}#${ctx.entityNumber ?? "review"}`,
-        debounceMs: config.commentDebounceMs,
-        onProgress: mirrorProgress(p),
-        onActivity: mirrorActivity(p),
-        budget: budgetFrom(config),
-        maxRuntimeMs: maxRuntimeMsFrom(config),
-        recursionLimit: config.recursionLimit,
-        maxRepeatedToolCalls: config.maxRepeatedToolCalls,
-      },
+    const deleted = await deleteProposedBranches(makeOctokit(token), ctx);
+    core.info(
+      deleted.length
+        ? `Deleted ${deleted.length} proposed branch(es): ${deleted.join(", ")}`
+        : "No proposed branches to clean up.",
     );
   } catch (err) {
-    rmSync(reviewOutputDir, { recursive: true, force: true });
-    throw err;
+    core.warning(`Could not clean up proposed branches: ${errorMessage(err)}`);
   }
-  applyUsage(record, config.model, result.tokens);
-  record.plan = result.todos;
-  record.stopReason = result.stopped;
-  record.stopDetail = result.stopDetail;
-  record.activities = result.activities;
-
-  // Read the findings the agent wrote (file-handoff).
-  const review = readFindings(reviewOutputDir, result.summary);
-  rmSync(reviewOutputDir, { recursive: true, force: true });
-  let unhandled = review.findings;
-  let fixSummary = "";
-
-  if (p.applyFixes) {
-    const { applied, unhandled: rest } = applyReviewSuggestions(
-      rootDir,
-      review.findings,
-      new Set(files.map((file) => file.filename)),
-    );
-    unhandled = rest;
-    if (applied.length > 0) {
-      const land = await landChangesForRun(p, {
-        isPRMode: true,
-        instruction: `Apply ${applied.length} review suggestion(s)`,
-        branchSuffix: p.branchSuffix,
-        requireApproval: config.requirePushApproval,
-      });
-      record.filesChanged = land.filesChanged;
-      record.branch = land.branch;
-      record.prUrl = land.prUrl;
-      record.approvalPending = land.approvalPending;
-    }
-    fixSummary = `${applied.length} suggestion(s) applied directly, ${unhandled.length} require manual review.`;
-  }
-
-  // Post the review — only the findings that weren't auto-applied still
-  // surface as comments (an applied suggestion is already in the diff).
-  await postReview(octokit, ctx, { summary: review.summary, findings: unhandled });
-  record.summary = [
-    `Reviewed ${files.length} file(s); posted ${unhandled.length} inline comment(s).`,
-    fixSummary,
-  ]
-    .filter(Boolean)
-    .join(" ");
-  record.status = "success";
-
-  if (commentId != null) {
-    await updateTrackingComment(
-      octokit,
-      ctx,
-      commentId,
-      p.renderBody({
-        status: "success",
-        instruction,
-        summary: `${record.summary}\n\n${review.summary}`,
-        prUrl: record.prUrl,
-        branch: record.branch,
-        approvalPending: record.approvalPending,
-        stopReason: record.stopReason,
-        stopDetail: record.stopDetail,
-        activity: record.activities?.at(-1),
-        tokens: record.tokens,
-        costUsd: record.costUsd,
-        runUrl: url,
-        memory: appendTurn(p.priorMemory, {
-          instruction,
-          summary: record.summary ?? "",
-          prUrl: record.prUrl,
-        }),
-      }),
-    );
-  }
-}
-
-/** Read the agent-written isolated review handoff; fall back to a summary-only review. */
-function readFindings(reviewOutputDir: string, fallbackSummary: string) {
-  const path = join(reviewOutputDir, REVIEW_FINDINGS_FILE);
-  if (existsSync(path)) {
-    try {
-      const parsed = parseFindings(JSON.parse(readFileSync(path, "utf8")));
-      if (!parsed.summary) parsed.summary = fallbackSummary;
-      return parsed;
-    } catch {
-      // Fall through to summary-only.
-    }
-  }
-  return { summary: fallbackSummary, findings: [] };
-}
-
-/** Record token usage + estimated cost on the run record. */
-function applyUsage(record: RunRecord, model: string, tokens: TokenUsage): void {
-  record.tokens = tokens;
-  record.costUsd = estimateCostUsd(model, tokens);
 }
 
 /** Post a refusal comment (when possible), set status, emit outputs, and exit cleanly. */
 async function refuse(
   octokit: Octokit,
   ctx: GitHubContext,
+  author: TrackingAuthor,
   record: RunRecord,
   reason: string,
 ): Promise<void> {
@@ -863,14 +451,15 @@ async function refuse(
     await getOrCreateComment(
       octokit,
       ctx,
+      author,
       renderTrackingBody({ status: "refused", error: reason }),
     ).catch(() => {});
   }
   await emitOutputs(record);
 }
 
-run().catch(async (err) => {
-  const message = err instanceof Error ? err.message : String(err);
+run().catch(async (err: unknown) => {
+  const message = errorMessage(err);
   await emitOutputs(buildFailureRecord(message, core.getInput("model") || "unknown")).catch(
     () => {},
   );

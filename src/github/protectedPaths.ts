@@ -5,6 +5,7 @@ export const DEFAULT_PROTECTED_PATHS = [
   ".github/deep-agent.yaml",
   ".deep-agent.yml",
   ".deep-agent.yaml",
+  ".github/workflows/**",
 ] as const;
 
 /** Parse workflow-owner extensions to the immutable protected-path floor. */
@@ -44,7 +45,7 @@ export function assertPublishableChanges(files: string[], protectedPaths: readon
 function globMatches(path: string, pattern: string): boolean {
   let expression = "^";
   for (let i = 0; i < pattern.length; i++) {
-    const char = pattern[i]!;
+    const char = pattern.charAt(i);
     if (char === "*") {
       if (pattern[i + 1] === "*") {
         expression += ".*";

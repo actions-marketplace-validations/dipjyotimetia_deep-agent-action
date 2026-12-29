@@ -30,6 +30,7 @@ jobs:
   # as an output the live jobs gate on.
   preflight:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       has_key: ${{ steps.check.outputs.has_key }}
     steps:
@@ -50,13 +51,15 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.has_key == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: "1.3.14"
+          bun-version: "1.5.0"
 
       - name: Run agent (implement)
         id: agent
@@ -79,13 +82,15 @@ jobs:
           printf '%s' "$RESULT_JSON" | EXPECT_STATUS=success bun run scripts/e2e/assert-result.ts
 
       - name: Download audit artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ steps.agent.outputs.audit_artifact }}
           path: ./artifact
 
       - name: Validate audit artifact
-        run: EXPECT_STATUS=success bun run scripts/e2e/assert-result.ts "./artifact/${{ steps.agent.outputs.audit_artifact }}.json"
+        env:
+          AUDIT_ARTIFACT: ${{ steps.agent.outputs.audit_artifact }}
+        run: EXPECT_STATUS=success bun run scripts/e2e/assert-result.ts "./artifact/${AUDIT_ARTIFACT}.json"
 
       - name: Cleanup (close PR + delete branch)
         if: always() && steps.agent.outputs.pr_url != ''
@@ -101,13 +106,15 @@ jobs:
     needs: [preflight, implement]
     if: needs.preflight.outputs.has_key == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: "1.3.14"
+          bun-version: "1.5.0"
 
       - name: Run agent (approval gate)
         id: agent
@@ -151,13 +158,15 @@ jobs:
     needs: [preflight, approval-gate]
     if: needs.preflight.outputs.has_key == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: "1.3.14"
+          bun-version: "1.5.0"
 
       - name: Run agent (budget cap)
         id: agent
@@ -201,14 +210,16 @@ jobs:
     needs: [preflight, budget-cap]
     if: needs.preflight.outputs.has_key == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: "1.3.14"
+          bun-version: "1.5.0"
 
       - name: Attempt protected guidance change
         id: agent

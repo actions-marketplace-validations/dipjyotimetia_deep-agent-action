@@ -19,24 +19,28 @@ All inputs are optional. Source of truth: [`action.yml`](../action.yml).
 | Input                          | Default  | Notes                                                                                                                                                                                                                     |
 | ------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `trigger_phrase`               | `@agent` | Matched at a word boundary, case-insensitive — `@agentic` does not match `@agent`.                                                                                                                                        |
-| `prompt`                       | —        | An explicit instruction that bypasses the trigger phrase. Used for `workflow_dispatch`, but works on any event — including `schedule`, see [`examples/scheduled-maintenance.yml`](../examples/scheduled-maintenance.yml). |
+| `prompt`                       | —        | An explicit instruction that bypasses the trigger phrase. Used for `workflow_dispatch`, `schedule`, and `workflow_run`; see the task presets below.                                                                        |
+| `task`                         | —        | Ready-made preset: `fix-ci`, `changelog`, `docs`, `maintenance`, `security-audit`. Provides a default instruction and system-prompt suffix. An explicit `prompt` overrides the instruction text. See [`examples/`](../examples/). |
+| `auto_review_on`               | —        | Comma/newline-separated `pull_request` actions that auto-trigger review without a mention (e.g. `opened,synchronize,ready_for_review`). Empty keeps mention-only behavior. See [`examples/review.yml`](../examples/review.yml). |
 | `auto_run_label`               | —        | Label that, when applied to an issue, runs the agent without a trigger-phrase match. The issue's title/body (or `auto_run_default_instruction`) becomes the instruction.                                                  |
 | `auto_run_assignee`            | —        | GitHub username that, when assigned to an issue, runs the agent without a trigger-phrase match.                                                                                                                           |
 | `auto_run_default_instruction` | —        | Fallback instruction for an `auto_run_label`/`auto_run_assignee` event when the issue has no usable title/body text.                                                                                                      |
 
 ### Model
 
-| Input      | Default           | Notes                                                                            |
-| ---------- | ----------------- | -------------------------------------------------------------------------------- |
-| `model`    | `claude-sonnet-5` | Optionally provider-prefixed (`openai:gpt-5`). See [providers.md](providers.md). |
-| `base_url` | —                 | Required for the `openai-compatible` provider; ignored otherwise.                |
+| Input            | Default           | Notes                                                                                                      |
+| ---------------- | ----------------- | ---------------------------------------------------------------------------------------------------------- |
+| `model`          | `claude-sonnet-5` | Optionally provider-prefixed (`openai:gpt-5`). See [providers.md](providers.md).                           |
+| `fallback_model` | —                 | Optional provider-prefixed model used when the primary fails to initialize, and to retry a model call that fails mid-run (implement mode).                          |
+| `base_url`       | —                 | Required for the `openai-compatible` provider; ignored otherwise.                                          |
 
 ### Authorization
 
-| Input                 | Default       | Notes                                                                                                            |
-| --------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `allowed_permissions` | `write,admin` | Comma-separated repo permission levels allowed to trigger the agent. `maintain` satisfies a `write` requirement. |
-| `fork_allow_label`    | —             | A label a write-access user applies to a fork PR to authorize a run. If unset, fork PRs **never** run.           |
+| Input                     | Default       | Notes                                                                                                            |
+| ------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `allowed_permissions`     | `write,admin` | Comma-separated repo permission levels allowed to trigger the agent. `maintain` satisfies a `write` requirement. |
+| `fork_allow_label`        | —             | A label a write-access user applies to a fork PR to authorize a run. If unset, fork PRs **never** run.           |
+| `allow_automation_actors` | `false`       | Allow bot actors on schedule/dispatch automation. Same-repo `workflow_run` CI-fix already allows bots and forces approval-gated landing; fork `workflow_run` heads are always refused. |
 
 ### Landing changes
 
@@ -44,7 +48,7 @@ All inputs are optional. Source of truth: [`action.yml`](../action.yml).
 | ----------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `require_push_approval` | `true`  | Gate landing behind human review: draft PR (issue mode) or a proposed branch + compare link (PR mode). Set `false` only when direct landing is intentional.                                                                                                                                                                                                                                             |
 | `verified_commits`      | `false` | Land via the GitHub App's `createCommitOnBranch` GraphQL mutation instead of `git push`, so commits show as "Verified". **Requires** `app_id`/`app_private_key` — the run fails loudly if set without App auth (no silent fallback to unsigned commits). **Limitation:** the mutation has no file-mode field, so executable-bit/symlink changes are not preserved (files always land as mode `100644`). |
-| `protected_paths`       | —       | Comma/newline-separated repository-relative globs that must never be published. This extends the immutable floor protecting `.deepagents/**` and recognized deep-agent config paths.                                                                                                                                                                                                                    |
+| `protected_paths`       | —       | Comma/newline-separated repository-relative globs that must never be published. This extends the immutable floor protecting `.deepagents/**`, recognized deep-agent config paths, and `.github/workflows/**`.                                                                                                                                                                                                                    |
 
 ### Triage (opt-in)
 
@@ -61,6 +65,10 @@ All inputs are optional. Source of truth: [`action.yml`](../action.yml).
 | `allowed_commands`      | dev toolchain (below) | Comma/newline-separated allow-list. Setting it **replaces** the default list. |
 | `denied_commands`       | —                     | Extra names to block. Always **merged with** the built-in deny-list.          |
 | `shell_timeout_seconds` | `600`                 | Max seconds per shell command.                                                |
+| `shell_sandbox`         | `auto`                | `auto` uses Docker when an image is set. With no image it refuses runs driven by outside input and warns on the rest. `docker` requires the image; `none` explicitly accepts running on the runner. See [security.md](security.md#choosing-where-commands-run). |
+| `shell_sandbox_image`   | —                     | Image with your toolchain for sandboxed shell commands and stdio MCP servers, pinned by digest. Setting this turns the sandbox on. |
+| `shell_sandbox_network` | `none`                | Container network: `none` or `bridge` (needed if commands install dependencies). |
+| `mcp_sandbox_network`   | `bridge`              | Container network for sandboxed stdio MCP servers: `bridge` or `none`.           |
 
 **Default allow-list** (from [`src/config.ts`](../src/config.ts)):
 
@@ -91,13 +99,15 @@ The deny-list always wins: a command on both lists is blocked. See [security.md]
 
 ### Cost & runtime controls
 
+Cost is estimated from a built-in price table (`src/agent/cost.ts`, dated in `PRICES_AS_OF`). Prompt-cache reads and writes, which the harness turns on for Anthropic and Bedrock, are priced at their discounted or premium rates rather than as full-price input.
+
 All are unset by default (no cap). A cap is metered across **every** model call — the main agent and its subagents — and aborts the run the instant a ceiling is crossed; the partial work then lands through the approval path (a draft PR / proposed branch) for review, and the matching output (`budget_stopped` or `timed_out`) is set to `true`. A no-progress loop or recursion ceiling sets `stalled` instead.
 
 | Input                 | Default | Notes                                                                                                                                                                                                                                                                                     |
 | --------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `max_cost_usd`        | —       | Abort once estimated spend reaches this many USD. **Requires a known model price** (see [`src/agent/cost.ts`](../src/agent/cost.ts)); on an unpriced model it never fires, so pair it with `max_total_tokens`.                                                                            |
 | `max_total_tokens`    | —       | Abort once cumulative billed tokens (input + output) reach this many. The count is **re-evaluated on each model call as the context grows**, not a running sum of fresh tokens — set it generously.                                                                                       |
-| `max_runtime_minutes` | —       | Abort the agent once it has been running this many minutes. Unlike GitHub's job-level `timeout-minutes` — which kills the job and loses everything — this stops the agent gracefully and lands the partial work as a draft for review. Use both: this cap somewhat below the job timeout. |
+| `max_runtime_minutes` | —       | Abort the agent once it has been running this many minutes. Unlike GitHub's job-level `timeout-minutes` — which kills the job and loses everything — this stops the agent gracefully and lands the partial work as a draft for review. Use both: this cap somewhat below the job timeout. A cancelled run (or a job that hits `timeout-minutes`) stops the agent and proposes finished edits too, but the runner allows only a few seconds before killing the process, so don't rely on it for large landings. |
 
 A malformed value (e.g. `"$5"` or a negative number) fails the run loudly rather than silently disabling the cap — a budget control has no safe default.
 
@@ -106,6 +116,7 @@ A malformed value (e.g. `"$5"` or a negative number) fails the run loudly rather
 | Input                     | Default | Notes                                                                                                                                                                           |
 | ------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `mcp_config`              | —       | MCP servers JSON (see [mcp-tools.yml](../examples/mcp-tools.yml)).                                                                                                              |
+| `mcp_optional`            | `false` | `true` skips MCP servers that fail to load (invalid JSON, a server that can't connect) with a warning. By default the run fails before any model call. |
 | `harness_profile`         | —       | Strict JSON deepagents harness profile. Supports prompt suffixes, tool-description overrides, excluded tools/middleware, and general-purpose subagent settings.                 |
 | `filesystem_permissions`  | —       | Strict JSON array of deepagents filesystem rules. Paths must be absolute globs; built-in filesystem writes under `.deepagents/` are always denied.                              |
 | `subagents`               | —       | Strict JSON array of synchronous specialist declarations. Every specialist must explicitly list the MCP tools it may use. See [Specialist subagents](#specialist-subagents).    |
@@ -149,7 +160,7 @@ Set these under `env:` (usually from `secrets`). Provider keys can come from a g
 
 Resolution order for the provider key: `provider_api_key` input → `PROVIDER_API_KEY` → `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → `GOOGLE_API_KEY` → `OPENROUTER_API_KEY`. See [providers.md](providers.md) for per-provider detail.
 
-> The agent's **shell** never sees these. Secrets are stripped from the agent environment by construction — see [security.md](security.md#3-secret-free-shell).
+> These are never placed in the agent **shell's** environment. For isolation beyond that, set `shell_sandbox_image` — see [security.md](security.md#3-shell-environment).
 
 ---
 

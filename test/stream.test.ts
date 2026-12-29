@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
-import { runAgentStream, type StreamActivity, type TodoItem } from "../src/agent/stream.js";
+import type { Todo } from "langchain";
+import { runAgentStream, type StreamActivity } from "../src/agent/stream.js";
 
 /** A fake agent whose stream yields the given "values"-mode state chunks. */
 function fakeAgent(chunks: unknown[]) {
   return {
-    stream: async function* () {
+    async *stream() {
       for (const chunk of chunks) yield chunk;
     },
   };
@@ -55,7 +56,7 @@ describe("runAgentStream", () => {
   });
 
   test("mirrors the latest todos plan and reports it on progress", async () => {
-    const seen: TodoItem[][] = [];
+    const seen: Todo[][] = [];
     const chunks = [
       { todos: [{ content: "step 1", status: "in_progress" }], messages: [] },
       { todos: [{ content: "step 1", status: "completed" }], messages: [new AIMessage("ok")] },
@@ -74,6 +75,12 @@ describe("runAgentStream", () => {
     expect(result.todos).toEqual([{ content: "step 1", status: "completed" }]);
     expect(seen.length).toBeGreaterThan(0);
     expect(seen.at(-1)).toEqual([{ content: "step 1", status: "completed" }]);
+  });
+
+  test("normalizes a todo status outside the harness's set to pending", async () => {
+    const chunks = [{ todos: [{ content: "odd", status: "blocked" }], messages: [] }];
+    const result = await runAgentStream(fakeAgent(chunks), {}, opts);
+    expect(result.todos).toEqual([{ content: "odd", status: "pending" }]);
   });
 
   test("reports typed tool activity without duplicating streamed state", async () => {
@@ -128,7 +135,7 @@ describe("runAgentStream", () => {
     // The fake stream drives the injected meter past the cap, then throws — as a
     // real cancelled LangGraph run would.
     const agent = {
-      stream: async function* (_input: unknown, config: any) {
+      async *stream(_input: unknown, config: any) {
         const meter = config.callbacks[0];
         yield {
           todos: [{ content: "work", status: "in_progress" }],
@@ -145,7 +152,7 @@ describe("runAgentStream", () => {
 
   test("budget: under the cap, completes normally with the meter's tokens", async () => {
     const agent = {
-      stream: async function* (_input: unknown, config: any) {
+      async *stream(_input: unknown, config: any) {
         const meter = config.callbacks[0];
         meter.handleLLMEnd(llmEnd(50, 10));
         yield { messages: [new AIMessage("done")] };
@@ -159,7 +166,7 @@ describe("runAgentStream", () => {
 
   test("no budget: a real error still propagates (catch only swallows budget aborts)", async () => {
     const agent = {
-      stream: async function* () {
+      async *stream() {
         yield { messages: [] };
         throw new Error("boom");
       },
@@ -172,7 +179,7 @@ describe("runAgentStream", () => {
     // real cancelled LangGraph run would. No budget is configured, so the
     // catch must key on the timeout, not the meter.
     const agent = {
-      stream: async function* (_input: unknown, config: any) {
+      async *stream(_input: unknown, config: any) {
         yield { messages: [new AIMessage("partial")] };
         await new Promise<void>((resolve) => {
           if (config.signal.aborted) return resolve();
@@ -193,7 +200,7 @@ describe("runAgentStream", () => {
     expect(result.summary).toBe("done");
 
     const failing = {
-      stream: async function* () {
+      async *stream() {
         yield { messages: [] };
         throw new Error("boom");
       },
@@ -230,7 +237,7 @@ describe("runAgentStream", () => {
         tool_calls: [{ name: "read_file", args: { path: "/src/index.ts" }, id }],
       });
     const agent = {
-      stream: async function* () {
+      async *stream() {
         try {
           yield {
             todos: [{ content: "inspect", status: "in_progress" }],
@@ -269,6 +276,75 @@ describe("runAgentStream", () => {
     expect(result.stopped).toBeUndefined();
   });
 
+  test("a file edit resets repeated-call tracking without any todo change", async () => {
+    const run = (id: string) =>
+      new AIMessage({
+        content: "",
+        tool_calls: [{ name: "execute", args: { command: "npm test" }, id }],
+      });
+    const edit = (id: string) =>
+      new AIMessage({
+        content: "",
+        tool_calls: [{ name: "edit_file", args: { file_path: `/${id}`, old_string: "a" }, id }],
+      });
+    const result = await runAgentStream(
+      fakeAgent([
+        { messages: [run("r1"), run("r2")] },
+        { messages: [run("r1"), run("r2"), edit("e1")] },
+        { messages: [run("r1"), run("r2"), edit("e1"), run("r3"), run("r4")] },
+      ]),
+      {},
+      { ...opts, maxRepeatedToolCalls: 3 },
+    );
+    expect(result.stopped).toBeUndefined();
+  });
+
+  test("the same edit repeating still stalls", async () => {
+    const edit = (id: string) =>
+      new AIMessage({
+        content: "",
+        tool_calls: [{ name: "edit_file", args: { file_path: "/a", old_string: "a" }, id }],
+      });
+    const result = await runAgentStream(
+      fakeAgent([{ messages: [edit("1"), edit("2"), edit("3")] }]),
+      {},
+      { ...opts, maxRepeatedToolCalls: 3 },
+    );
+    expect(result.stopped).toBe("stalled");
+  });
+
+  test("surfaces the main agent's structured response but not a subagent's", async () => {
+    const result = await runAgentStream(
+      fakeAgent([
+        [["subagent"], { messages: [], structuredResponse: { from: "subagent" } }],
+        { messages: [], structuredResponse: { from: "main" } },
+      ]),
+      {},
+      opts,
+    );
+    expect(result.structuredResponse).toEqual({ from: "main" });
+  });
+
+  test("meters usage and cost with no budget configured", async () => {
+    const agent = {
+      async *stream(_input: unknown, config: any) {
+        config.callbacks[0].handleLLMEnd(llmEnd(1_000_000, 0));
+        yield { messages: [new AIMessage("done")] };
+      },
+    };
+    const result = await runAgentStream(
+      agent,
+      {},
+      {
+        ...opts,
+        budget: { model: "anthropic:claude-sonnet-4-6" },
+      },
+    );
+    expect(result.tokens).toEqual({ input: 1_000_000, output: 0 });
+    expect(result.costUsd).toBe(3);
+    expect(result.stopped).toBeUndefined();
+  });
+
   test("does not collide repeated calls with different arguments or namespaces", async () => {
     const rootRead = new AIMessage({
       content: "",
@@ -297,7 +373,7 @@ describe("runAgentStream", () => {
 
   test("turns a recursion-ceiling error into a recoverable stalled stop", async () => {
     const agent = {
-      stream: async function* () {
+      async *stream() {
         yield {
           todos: [{ content: "partial work", status: "in_progress" }],
           messages: [new AIMessage("Still working")],
@@ -315,7 +391,7 @@ describe("runAgentStream", () => {
   test("recursionLimit: passed through to the stream config", async () => {
     const seen: number[] = [];
     const agent = {
-      stream: async function* (_input: unknown, config: any) {
+      async *stream(_input: unknown, config: any) {
         seen.push(config.recursionLimit);
         yield { messages: [] };
       },
@@ -323,5 +399,49 @@ describe("runAgentStream", () => {
     await runAgentStream(agent, {}, opts);
     await runAgentStream(agent, {}, { ...opts, recursionLimit: 400 });
     expect(seen).toEqual([150, 400]);
+  });
+});
+
+describe("runAgentStream cancellation", () => {
+  test("a cancelled workflow stops the run cleanly with stopped='cancelled'", async () => {
+    const cancel = new AbortController();
+    const agent = {
+      async *stream(_input: unknown, config: any) {
+        yield { messages: [new AIMessage("partial")] };
+        cancel.abort();
+        await new Promise<void>((resolve) => {
+          if (config.signal.aborted) return resolve();
+          config.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        throw new Error("Aborted");
+      },
+    };
+    const result = await runAgentStream(
+      agent,
+      {},
+      { threadId: "t", debounceMs: 0, recursionLimit: 10, cancelSignal: cancel.signal },
+    );
+    expect(result.stopped).toBe("cancelled");
+    expect(result.summary).toBe("partial");
+  });
+
+  test("an already-cancelled signal stops before the agent does any work", async () => {
+    const cancel = new AbortController();
+    cancel.abort();
+    let sawAborted = false;
+    const agent = {
+      async *stream(_input: unknown, config: any) {
+        sawAborted = config.signal.aborted;
+        if (sawAborted) throw new Error("Aborted");
+        yield { messages: [new AIMessage("unreachable")] };
+      },
+    };
+    const result = await runAgentStream(
+      agent,
+      {},
+      { threadId: "t", debounceMs: 0, recursionLimit: 10, cancelSignal: cancel.signal },
+    );
+    expect(sawAborted).toBe(true);
+    expect(result.stopped).toBe("cancelled");
   });
 });

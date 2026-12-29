@@ -21,9 +21,14 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: demo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   demo:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Require provider key
         env:
@@ -34,8 +39,9 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Run Deep Agent

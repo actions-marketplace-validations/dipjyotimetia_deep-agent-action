@@ -11,7 +11,19 @@ inputs:
     required: false
     default: "@agent"
   prompt:
-    description: "Explicit instruction for workflow_dispatch runs (bypasses the trigger phrase)."
+    description: "Explicit instruction for workflow_dispatch / schedule / workflow_run runs (bypasses the trigger phrase)."
+    required: false
+  task:
+    description: >-
+      Ready-made task preset that supplies a default instruction and system-prompt guidance:
+      fix-ci, changelog, docs, maintenance, security-audit. An explicit prompt overrides the
+      default instruction; the task's system guidance still applies. Use with schedule,
+      workflow_dispatch, or workflow_run.
+    required: false
+  auto_review_on:
+    description: >-
+      Comma/newline-separated pull_request actions that auto-trigger review mode without an
+      @agent mention (e.g. opened,synchronize,ready_for_review). Empty keeps mention-only review.
     required: false
   model:
     description: >-
@@ -21,12 +33,31 @@ inputs:
       'bedrock:anthropic.claude-3-5-sonnet-20241022-v2:0', 'openai-compatible:llama-3.1-70b'.
     required: false
     default: "claude-sonnet-5"
+  fallback_model:
+    description: >-
+      Optional provider-prefixed model used when the primary model fails to initialize
+      (for example a bad id or provider client error at construction time), and, in
+      implement mode, to retry a model call that fails mid-run (outage, quota, overload).
+    required: false
   base_url:
     description: "Endpoint URL for the 'openai-compatible' provider (Groq, xAI, DeepSeek, Together, Ollama, vLLM, …)."
     required: false
-  mcp_config:
-    description: 'MCP servers JSON: { "mcpServers": { name: { command, args, env } | { url } } }. Tools are exposed to the agent.'
+  allow_automation_actors:
+    description: >-
+      Allow bot actors (e.g. github-actions[bot]) to trigger schedule/dispatch automation.
+      Same-repo workflow_run CI-fix runs already allow bots and force approval-gated landing.
     required: false
+    default: "false"
+  mcp_config:
+    description: 'MCP servers JSON: { "mcpServers": { name: { command, args, env } | { url } } }. Tools are exposed to the agent. With the Docker sandbox on, stdio servers run in containers too.'
+    required: false
+  mcp_optional:
+    description: >-
+      When 'true', MCP servers that fail to load (bad JSON, a server that can't connect) are
+      skipped with a warning. By default the run fails before any model call, so the agent never
+      runs without the tools the workflow configured.
+    required: false
+    default: "false"
   harness_profile:
     description: >-
       Optional deepagents harness profile JSON. Supports systemPromptSuffix, toolDescriptionOverrides,
@@ -69,6 +100,25 @@ inputs:
     description: "Max seconds for a single shell command."
     required: false
     default: "600"
+  shell_sandbox:
+    description: >-
+      Where model-directed shell commands run. 'auto' uses Docker when shell_sandbox_image is set. Without an image
+      it refuses runs driven by outside input (fork PR code, or an issue someone other than the actor wrote) and warns
+      on the rest. 'docker' requires the image. 'none' explicitly accepts running on the runner, where commands can
+      read this action's secrets through /proc on Linux. Docker needs a Linux runner with a daemon.
+    required: false
+    default: "auto"
+  shell_sandbox_image:
+    description: "Container image providing your toolchain for sandboxed shell commands and stdio MCP servers. Pin it by digest. Setting this turns the sandbox on."
+    required: false
+  shell_sandbox_network:
+    description: "Container network for sandboxed shell commands: 'none' (default) or 'bridge', needed if commands install dependencies."
+    required: false
+    default: "none"
+  mcp_sandbox_network:
+    description: "Container network for sandboxed stdio MCP servers: 'bridge' (default) or 'none'."
+    required: false
+    default: "bridge"
   comment_debounce_ms:
     description: "Minimum interval between tracking-comment progress edits."
     required: false
@@ -96,7 +146,7 @@ inputs:
   protected_paths:
     description: >-
       Comma/newline-separated repository-relative globs for additional files the agent may never publish.
-      Repository .deepagents guidance and deep-agent config paths are always protected.
+      Repository .deepagents guidance, deep-agent config paths, and .github/workflows are always protected.
     required: false
   verified_commits:
     description: >-
@@ -180,7 +230,7 @@ inputs:
     required: false
     default: "150"
   max_repeated_tool_calls:
-    description: "Stop when the same tool call repeats without todo progress. Default 8; raise only for intentional repeated operations."
+    description: "Stop when the same tool call repeats with no todo progress or file edit in between. Default 8; raise only for intentional repeated operations."
     required: false
     default: "8"
 
@@ -188,12 +238,45 @@ outputs:
   status:
     description: "Run outcome: success | skipped | refused | failed."
     value: ${{ steps.agent.outputs.status }}
+  mode:
+    description: "Resolved execution mode: agent | review | noop."
+    value: ${{ steps.agent.outputs.mode }}
+  task:
+    description: "Ready-made task id when a preset drove the run (fix-ci, changelog, docs, maintenance, security-audit)."
+    value: ${{ steps.agent.outputs.task }}
   pr_url:
     description: "URL of the opened pull request, if any."
     value: ${{ steps.agent.outputs.pr_url }}
   branch:
     description: "Branch the agent pushed to, if any."
     value: ${{ steps.agent.outputs.branch }}
+  commit_sha:
+    description: "Tip commit SHA after a successful land, if any."
+    value: ${{ steps.agent.outputs.commit_sha }}
+  summary:
+    description: "Short human-readable summary of the run outcome."
+    value: ${{ steps.agent.outputs.summary }}
+  files_changed:
+    description: "Newline-separated list of files changed by the agent."
+    value: ${{ steps.agent.outputs.files_changed }}
+  files_changed_count:
+    description: "Number of files changed by the agent."
+    value: ${{ steps.agent.outputs.files_changed_count }}
+  cost_usd:
+    description: "Estimated USD cost when the model price is known; empty otherwise."
+    value: ${{ steps.agent.outputs.cost_usd }}
+  tokens_input:
+    description: "Billed input token count when reported by the provider."
+    value: ${{ steps.agent.outputs.tokens_input }}
+  tokens_output:
+    description: "Billed output token count when reported by the provider."
+    value: ${{ steps.agent.outputs.tokens_output }}
+  findings_count:
+    description: "Number of review findings when mode is review; 0 otherwise."
+    value: ${{ steps.agent.outputs.findings_count }}
+  findings_json:
+    description: "JSON array of review findings (path, line, body, optional severity/suggestion)."
+    value: ${{ steps.agent.outputs.findings_json }}
   budget_stopped:
     description: "'true' when the run was stopped early by a cost/token budget cap (partial work opened for review)."
     value: ${{ steps.agent.outputs.budget_stopped }}
@@ -203,6 +286,9 @@ outputs:
   stalled:
     description: "'true' when the agent stopped after repeated no-progress tool calls or reaching its recursion ceiling; partial work is review-gated."
     value: ${{ steps.agent.outputs.stalled }}
+  cancelled:
+    description: "'true' when the workflow run was cancelled while the agent worked; partial work is review-gated."
+    value: ${{ steps.agent.outputs.cancelled }}
   audit_artifact:
     description: "Invocation-unique name of the uploaded audit-record artifact."
     value: ${{ steps.audit.outputs.artifact_name }}
@@ -214,9 +300,9 @@ runs:
   using: "composite"
   steps:
     - name: Set up Bun
-      uses: oven-sh/setup-bun@v2
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       with:
-        bun-version: "1.4.0"
+        bun-version: "1.5.0"
         token: ${{ inputs.github_token || github.token }}
 
     - name: Initialize audit record
@@ -236,15 +322,20 @@ runs:
     - name: Run Deep Agent
       id: agent
       shell: bash
-      run: bun run "${{ github.action_path }}/src/index.ts"
+      run: bun run "$GITHUB_ACTION_PATH/src/index.ts"
       env:
         DEEP_AGENT_AUDIT_PATH: ${{ steps.audit.outputs.audit_path }}
         DEEP_AGENT_INVOCATION_ID: ${{ steps.audit.outputs.audit_id }}
         INPUT_TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
         INPUT_PROMPT: ${{ inputs.prompt }}
+        INPUT_TASK: ${{ inputs.task }}
+        INPUT_AUTO_REVIEW_ON: ${{ inputs.auto_review_on }}
         INPUT_MODEL: ${{ inputs.model }}
+        INPUT_FALLBACK_MODEL: ${{ inputs.fallback_model }}
         INPUT_BASE_URL: ${{ inputs.base_url }}
+        INPUT_ALLOW_AUTOMATION_ACTORS: ${{ inputs.allow_automation_actors }}
         INPUT_MCP_CONFIG: ${{ inputs.mcp_config }}
+        INPUT_MCP_OPTIONAL: ${{ inputs.mcp_optional }}
         INPUT_HARNESS_PROFILE: ${{ inputs.harness_profile }}
         INPUT_FILESYSTEM_PERMISSIONS: ${{ inputs.filesystem_permissions }}
         INPUT_SUBAGENTS: ${{ inputs.subagents }}
@@ -256,6 +347,10 @@ runs:
         INPUT_AUTO_RUN_ASSIGNEE: ${{ inputs.auto_run_assignee }}
         INPUT_AUTO_RUN_DEFAULT_INSTRUCTION: ${{ inputs.auto_run_default_instruction }}
         INPUT_SHELL_TIMEOUT_SECONDS: ${{ inputs.shell_timeout_seconds }}
+        INPUT_SHELL_SANDBOX: ${{ inputs.shell_sandbox }}
+        INPUT_SHELL_SANDBOX_IMAGE: ${{ inputs.shell_sandbox_image }}
+        INPUT_SHELL_SANDBOX_NETWORK: ${{ inputs.shell_sandbox_network }}
+        INPUT_MCP_SANDBOX_NETWORK: ${{ inputs.mcp_sandbox_network }}
         INPUT_COMMENT_DEBOUNCE_MS: ${{ inputs.comment_debounce_ms }}
         INPUT_PROVIDER_API_KEY: ${{ inputs.provider_api_key }}
         INPUT_APP_ID: ${{ inputs.app_id }}
@@ -290,7 +385,7 @@ runs:
     # each other's immutable artifacts.
     - name: Upload audit record
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: ${{ steps.audit.outputs.artifact_name }}
         path: ${{ steps.audit.outputs.audit_path }}

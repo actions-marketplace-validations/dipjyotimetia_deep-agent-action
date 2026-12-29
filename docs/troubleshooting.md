@@ -6,9 +6,9 @@ Start by opening the workflow run in the **Actions** tab — the log says why a 
 
 The run was likely a **no-op**. Check, in order:
 
-1. **The workflow listens to the event you used.** A comment on an issue fires `issue_comment`; a comment on a PR's *Files changed* tab fires `pull_request_review_comment`. If your `on:` block doesn't include the event, nothing runs.
+1. **The workflow listens to the event you used.** A comment on an issue fires `issue_comment`; a comment on a PR's *Files changed* tab fires `pull_request_review_comment` (the agent is told which file and lines it was left on); a mention in a submitted review's body fires `pull_request_review`. If your `on:` block doesn't include the event, nothing runs.
 2. **The trigger phrase matches.** It must appear at a word boundary and is case-insensitive. `@agent do X` matches; `email@agentcorp.com` does not. If you changed `trigger_phrase`, use the new phrase.
-3. **It's a supported action type.** For `issues`, only `opened, reopened, edited, assigned, labeled` are considered; for `pull_request`, only `opened, reopened, ready_for_review, edited`. Bare `pull_request` events without a mention are intentionally a no-op.
+3. **It's a supported action type.** For `issues`, a mention counts on `opened`, `reopened` and `edited`; `labeled` and `assigned` run only for the configured `auto_run_label` / `auto_run_assignee`, never because the issue body already mentions the agent. For `pull_request`, only `opened, reopened, ready_for_review, edited`. Comments count on `created` and `edited`, never `deleted`. An `edited` event runs only when the edit **adds** the trigger phrase, so re-saving text that already mentioned the agent doesn't start another run. Bare `pull_request` events without a mention are intentionally a no-op.
 4. **`workflow_dispatch` runs** need a non-empty `prompt` input — there's no mention to parse.
 
 ## "Request not authorized" / `status: refused`
@@ -89,3 +89,35 @@ That's `max_runtime_minutes` or `max_cost_usd` / `max_total_tokens` doing their 
 ## Still stuck?
 
 Open an issue with the run URL, the `status` output, and the relevant log excerpt. The `deep-agent-run` artifact attached to the run contains the full machine-readable record.
+
+## "Command blocked by policy"
+
+The guard refused a shell command, and the reason is in the message and the audit record. Common cases since the guard became stricter:
+
+- **`$(...)`, backticks, or `<(...)`:** command substitution isn't allowed; the agent should run the steps separately.
+- **`git commit`, `push`, `config`, and similar:** these belong to the control plane. The agent should leave its changes uncommitted.
+- **A path under `.git` or `/proc`:** refused. Use `git status`, `git diff`, or `git log` to inspect the repository.
+
+## "Refusing to publish protected paths"
+
+The run changed a protected file: `.deepagents/**`, a deep-agent config path, `.github/workflows/**`, or a `protected_paths` entry. Nothing was published. Make that change yourself in a normal PR.
+
+## "Refusing to land: the agent replaced the .git directory"
+
+The agent's commands replaced or redirected the Git directory, so the action won't run Git against it. Treat the run as suspicious and check what instruction it was given.
+
+## "No review was posted"
+
+The review agent stopped or finished without returning a structured result. The message says why. If it hit a limit, raise `max_cost_usd`, `max_total_tokens`, `max_runtime_minutes`, or `recursion_limit`, then ask again.
+
+## "Refusing to run without a shell sandbox"
+
+The run would execute fork PR code, or take its instructions from an issue someone other than the actor wrote, and no sandbox image is set. Set `shell_sandbox_image`, or `shell_sandbox: none` if you accept that commands could read this action's secrets.
+
+## `shell_sandbox` failures
+
+- **"the Docker daemon is unavailable":** the runner needs Docker. GitHub-hosted Linux runners have it; macOS and Windows runners do not.
+- **"Could not pull shell_sandbox_image":** check the image reference and any registry login step earlier in the job.
+- **A command isn't found inside the sandbox:** the tool must be in your image. Host toolchains aren't visible there.
+- **Dependency installs fail:** the default network is `none`. Set `shell_sandbox_network: bridge`, or build dependencies into the image.
+- **An MCP server fails to start:** its command (`npx`, `uvx`, …) must be in the image, or give that server its own `command: docker` configuration.

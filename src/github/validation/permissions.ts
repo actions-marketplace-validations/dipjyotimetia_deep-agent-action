@@ -1,5 +1,6 @@
 import * as core from "@actions/core";
 import type { Octokit } from "../client.js";
+import { errorMessage } from "../../errors.js";
 
 /**
  * Decide if a permission level is sufficient. `maintain` implies write access,
@@ -16,12 +17,12 @@ export function isPermitted(permission: string | undefined, allowed: string[]): 
 
 /**
  * Check whether `username` has one of the allowed permission levels on the repo.
- * Returns a refusal reason string when not permitted, otherwise null.
+ * A refusal always carries a reason to post; `permission` is absent when the lookup failed.
  */
 export async function checkActorPermission(
   octokit: Octokit,
   params: { owner: string; repo: string; username: string; allowed: string[] },
-): Promise<{ ok: boolean; permission?: string; reason?: string }> {
+): Promise<{ ok: true; permission: string } | { ok: false; permission?: string; reason: string }> {
   try {
     const res = await octokit.rest.repos.getCollaboratorPermissionLevel({
       owner: params.owner,
@@ -42,9 +43,7 @@ export async function checkActorPermission(
   } catch (err) {
     // Fail closed, but leave a diagnostic so a transient API failure is
     // distinguishable from a genuine permission refusal in the run log.
-    core.warning(
-      `Permission lookup for @${params.username} failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    core.warning(`Permission lookup for @${params.username} failed: ${errorMessage(err)}`);
     return {
       ok: false,
       reason: `Could not verify repository permissions for @${params.username}.`,

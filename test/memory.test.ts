@@ -1,3 +1,4 @@
+import type { Todo } from "langchain";
 import { describe, expect, test } from "bun:test";
 import {
   parseMemory,
@@ -42,6 +43,24 @@ describe("parseMemory is defensive", () => {
     expect(parseMemory(`<!-- deep-agent:memory:${badJson} -->`)).toEqual([]);
   });
 
+  test("drops stored todos whose status the harness's write_todos would reject", () => {
+    const stored = Buffer.from(
+      JSON.stringify([
+        {
+          instruction: "i",
+          summary: "s",
+          openTodos: [
+            { content: "keep", status: "in_progress" },
+            { content: "drop", status: "blocked" },
+            { content: "drop too", status: 3 },
+          ],
+        },
+      ]),
+    ).toString("base64");
+    const [turn] = parseMemory(`<!-- deep-agent:memory:${stored} -->`);
+    expect(turn!.openTodos).toEqual([{ content: "keep", status: "in_progress" }]);
+  });
+
   test("drops malformed turns but keeps well-formed ones", () => {
     const mixed = Buffer.from(
       JSON.stringify([{ instruction: "ok", summary: "fine" }, { instruction: 5 }, null]),
@@ -83,10 +102,13 @@ describe("appendTurn", () => {
   });
 
   test("keeps only non-completed todos, capped to 10, on the new turn", () => {
-    const todos = [
+    const todos: Todo[] = [
       { content: "done", status: "completed" },
       { content: "still going", status: "in_progress" },
-      ...Array.from({ length: 15 }, (_, i) => ({ content: `pending ${i}`, status: "pending" })),
+      ...Array.from({ length: 15 }, (_, i): Todo => ({
+        content: `pending ${i}`,
+        status: "pending",
+      })),
     ];
     const [t] = appendTurn([], { instruction: "r", summary: "s", openTodos: todos });
     expect(t!.openTodos!.length).toBe(10);
@@ -154,5 +176,20 @@ describe("buildMemoryContext", () => {
     expect(buildMemoryContext(turns, { resume: true })).not.toContain(
       "Resuming an incomplete plan",
     );
+  });
+});
+
+describe("reviewed commit in memory", () => {
+  test("round-trips a valid sha and drops anything else", () => {
+    const reviewed = appendTurn([], {
+      instruction: "review",
+      summary: "ok",
+      reviewedSha: "abc1234",
+    });
+    expect(parseMemory(renderMemoryBlock(reviewed))[0]?.reviewedSha).toBe("abc1234");
+    const forged = renderMemoryBlock([
+      { instruction: "r", summary: "s", reviewedSha: "not a sha; rm -rf" },
+    ]);
+    expect(parseMemory(forged)[0]?.reviewedSha).toBeUndefined();
   });
 });

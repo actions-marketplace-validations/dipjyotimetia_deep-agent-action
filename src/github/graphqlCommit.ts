@@ -1,19 +1,24 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
 import type { Octokit } from "./client.js";
+import { isUntrustedPrHead } from "./fork.js";
 import { truncateBody } from "./text.js";
 import {
+  assertDirectPushAllowed,
   buildPrBody,
+  commitBody,
+  type LandingDetails,
   commitTitle,
   compareUrl,
   explainGitHubError,
   generateBranchName,
   proposedBranchName,
   reuseExistingPr,
-  runGit,
+  runGitUntrimmed,
   type LandResult,
 } from "./ops.js";
 import type { GitHubContext } from "../types.js";
+import { errorMessage } from "../errors.js";
 
 export interface FileAddition {
   path: string;
@@ -67,6 +72,23 @@ export function parsePorcelainStatus(porcelain: string): {
 }
 
 /**
+ * Read a changed file's bytes for publishing. A symlink is rejected when it
+ * leaves the checkout: this path publishes file contents rather than the link,
+ * so following one could put any file readable on the runner into a commit.
+ */
+function readPublishableFile(rootDir: string, path: string): Buffer {
+  const full = join(rootDir, path);
+  if (lstatSync(full).isSymbolicLink()) {
+    const root = realpathSync(rootDir);
+    const rel = relative(root, realpathSync(full));
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`Refusing to publish ${path}: it is a symlink leaving the repository.`);
+    }
+  }
+  return readFileSync(full);
+}
+
+/**
  * Compute the working tree's uncommitted changes as `createCommitOnBranch`
  * inputs. Every addition is read as raw bytes and base64-encoded (binary
  * safe). Known limitation: the GraphQL mutation has no file-mode field, so
@@ -74,12 +96,12 @@ export function parsePorcelainStatus(porcelain: string): {
  * as mode 100644 regardless of their mode in the working tree.
  */
 export function computeChangeset(rootDir: string): Changeset {
-  const porcelain = runGit(["status", "--porcelain"], rootDir);
+  const porcelain = runGitUntrimmed(["status", "--porcelain", "--untracked-files=all"], rootDir);
   const { additionPaths, deletionPaths } = parsePorcelainStatus(porcelain);
   return {
     additions: additionPaths.map((path) => ({
       path,
-      contents: readFileSync(join(rootDir, path)).toString("base64"),
+      contents: readPublishableFile(rootDir, path).toString("base64"),
     })),
     deletions: deletionPaths.map((path) => ({ path })),
     filesChanged: [...additionPaths, ...deletionPaths],
@@ -139,6 +161,8 @@ export async function createCommitOnBranchMutation(
     branch: string;
     expectedHeadOid: string;
     message: string;
+    /** Optional commit message body (e.g. a co-author trailer). */
+    body?: string;
     additions: FileAddition[];
     deletions: FileDeletion[];
   },
@@ -152,7 +176,7 @@ export async function createCommitOnBranchMutation(
           repositoryNameWithOwner: `${params.owner}/${params.repo}`,
           branchName: params.branch,
         },
-        message: { headline: params.message },
+        message: { headline: params.message, ...(params.body ? { body: params.body } : {}) },
         expectedHeadOid: params.expectedHeadOid,
         fileChanges: {
           additions: params.additions,
@@ -161,7 +185,7 @@ export async function createCommitOnBranchMutation(
       },
     })
     .catch((err: unknown) => {
-      throw new Error(explainGitHubError(err instanceof Error ? err.message : String(err)));
+      throw new Error(explainGitHubError(errorMessage(err)));
     });
   return result.createCommitOnBranch.commit;
 }
@@ -186,6 +210,10 @@ export async function landChangesVerified(params: {
   continuingBranch?: boolean;
   /** The repo's default branch; required for the issue/dispatch new-branch path. */
   baseBranch?: string;
+  /** The commit the agent started from; a fork PR's head has no branch here to look up. */
+  startSha?: string;
+  /** Summary, run link and co-author for the PR body and commit message. */
+  details?: LandingDetails;
 }): Promise<LandResult> {
   const { octokit, ctx, rootDir, isPRMode, instruction, branchSuffix } = params;
 
@@ -201,36 +229,48 @@ export async function landChangesVerified(params: {
     }
     if (params.requireApproval) {
       const proposed = proposedBranchName(ctx, branchSuffix);
-      const baseOid = await getRefOid(octokit, ctx.owner, ctx.repo, ctx.prHeadRef);
+      const baseOid =
+        isUntrustedPrHead(ctx) && params.startSha
+          ? params.startSha
+          : await getRefOid(octokit, ctx.owner, ctx.repo, ctx.prHeadRef);
       await ensureRefExists(octokit, {
         owner: ctx.owner,
         repo: ctx.repo,
         branch: proposed,
         fromSha: baseOid,
       });
-      await createCommitOnBranchMutation(octokit, {
+      const commit = await createCommitOnBranchMutation(octokit, {
         owner: ctx.owner,
         repo: ctx.repo,
         branch: proposed,
         expectedHeadOid: baseOid,
         message: title,
+        body: commitBody(params.details),
         additions: changeset.additions,
         deletions: changeset.deletions,
       });
       const compare = compareUrl(ctx, ctx.prHeadRef, proposed);
-      return { filesChanged, branch: proposed, prUrl: compare, approvalPending: true };
+      return {
+        filesChanged,
+        branch: proposed,
+        prUrl: compare,
+        approvalPending: true,
+        commitSha: commit.oid,
+      };
     }
+    assertDirectPushAllowed(ctx);
     const headOid = await getRefOid(octokit, ctx.owner, ctx.repo, ctx.prHeadRef);
-    await createCommitOnBranchMutation(octokit, {
+    const commit = await createCommitOnBranchMutation(octokit, {
       owner: ctx.owner,
       repo: ctx.repo,
       branch: ctx.prHeadRef,
       expectedHeadOid: headOid,
       message: title,
+      body: commitBody(params.details),
       additions: changeset.additions,
       deletions: changeset.deletions,
     });
-    return { filesChanged, branch: ctx.prHeadRef };
+    return { filesChanged, branch: ctx.prHeadRef, commitSha: commit.oid };
   }
 
   // Issue/dispatch: reuse the issue's existing branch when continuing, else
@@ -252,12 +292,13 @@ export async function landChangesVerified(params: {
     });
     branchOid = baseOid;
   }
-  await createCommitOnBranchMutation(octokit, {
+  const commit = await createCommitOnBranchMutation(octokit, {
     owner: ctx.owner,
     repo: ctx.repo,
     branch,
     expectedHeadOid: branchOid,
     message: title,
+    body: commitBody(params.details),
     additions: changeset.additions,
     deletions: changeset.deletions,
   });
@@ -271,6 +312,7 @@ export async function landChangesVerified(params: {
       branch,
       prUrl: reusedPr.url,
       approvalPending: reusedPr.isDraft,
+      commitSha: commit.oid,
     };
   }
 
@@ -281,12 +323,18 @@ export async function landChangesVerified(params: {
       head: branch,
       base: params.baseBranch ?? "main",
       title,
-      body: truncateBody(buildPrBody(ctx, instruction)),
+      body: truncateBody(buildPrBody(ctx, instruction, params.details)),
       draft: params.requireApproval,
     })
     .catch((err: unknown) => {
-      throw new Error(explainGitHubError(err instanceof Error ? err.message : String(err)));
+      throw new Error(explainGitHubError(errorMessage(err)));
     });
 
-  return { filesChanged, branch, prUrl: pr.data.html_url, approvalPending: params.requireApproval };
+  return {
+    filesChanged,
+    branch,
+    prUrl: pr.data.html_url,
+    approvalPending: params.requireApproval,
+    commitSha: commit.oid,
+  };
 }

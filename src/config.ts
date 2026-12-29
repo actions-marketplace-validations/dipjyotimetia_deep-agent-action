@@ -1,9 +1,10 @@
 import * as core from "@actions/core";
-import type { Config } from "./types.js";
+import type { Config, ConfigBase, ShellNetwork, ShellSandboxConfig } from "./types.js";
 import { parseFilesystemPermissions, parseHarnessProfile } from "./agent/policy.js";
 import { parseSubagents } from "./agent/subagents.js";
 import { DEFAULT_PROTECTED_PATHS, parseProtectedPaths } from "./github/protectedPaths.js";
-import { DEFAULT_TRIAGE_LABELS, type TriageLabels } from "./modes/triage.js";
+import { DEFAULT_TRIAGE_LABELS, type TriageLabels } from "./modes/triageLabels.js";
+import { parseTask } from "./modes/tasks.js";
 
 /** Default shell commands the agent is allowed to run. */
 export const DEFAULT_ALLOWED_COMMANDS = [
@@ -57,7 +58,7 @@ export const DEFAULT_DENIED_COMMANDS = [
  * `openai:gpt-5` -> `{ provider: "openai", name: "gpt-5", full: "openai:gpt-5" }`
  */
 /** Bare-model-name prefix → provider inference (when no explicit `provider:` prefix). */
-const PROVIDER_BY_PREFIX: ReadonlyArray<[RegExp, string]> = [
+const PROVIDER_BY_PREFIX: readonly [RegExp, string][] = [
   [/^claude/i, "anthropic"],
   [/^(gpt|o\d)/i, "openai"],
   [/^gemini/i, "google"],
@@ -168,16 +169,78 @@ function loadTriageLabels(): TriageLabels {
   };
 }
 
+/** Raw shell-sandbox inputs before they become a discriminated config. */
+export interface ShellSandboxInput {
+  mode?: string;
+  image?: string;
+  network?: string;
+  mcpNetwork?: string;
+}
+
+function parseShellNetwork(
+  raw: string | undefined,
+  name: string,
+  fallback: ShellNetwork,
+): ShellNetwork {
+  const network = raw?.trim() || fallback;
+  if (network !== "none" && network !== "bridge") {
+    throw new Error(`${name} must be "none" or "bridge"; got "${raw}".`);
+  }
+  return network;
+}
+
+/** Parse the shell sandbox inputs, failing loudly on anything that would weaken them. */
+export function parseShellSandbox(raw: ShellSandboxInput): ShellSandboxConfig {
+  const mode = raw.mode?.trim() || "auto";
+  const network = parseShellNetwork(raw.network, "shell_sandbox_network", "none");
+  // MCP servers usually exist to reach an outside service.
+  const mcpNetwork = parseShellNetwork(raw.mcpNetwork, "mcp_sandbox_network", "bridge");
+  const image = raw.image?.trim() || undefined;
+  if (mode !== "auto" && mode !== "none" && mode !== "docker") {
+    throw new Error(`shell_sandbox must be "auto", "none", or "docker"; got "${raw.mode}".`);
+  }
+  if (image && !/^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/.test(image)) {
+    throw new Error(`shell_sandbox_image is not a valid image reference: "${image}".`);
+  }
+  if (mode === "docker" || (mode === "auto" && image)) {
+    if (!image) throw new Error(`shell_sandbox "docker" requires shell_sandbox_image.`);
+    return {
+      shellSandbox: "docker",
+      shellSandboxImage: image,
+      shellSandboxNetwork: network,
+      mcpSandboxNetwork: mcpNetwork,
+    };
+  }
+  return {
+    shellSandbox: mode,
+    shellSandboxImage: image,
+    shellSandboxNetwork: network,
+    mcpSandboxNetwork: mcpNetwork,
+  };
+}
+
+/** Keep the sandbox discriminant intact when joining it to the rest of the config. */
+function configWithSandbox(fields: ConfigBase, sandbox: ShellSandboxConfig): Config {
+  if (sandbox.shellSandbox === "docker") return { ...fields, ...sandbox };
+  return { ...fields, ...sandbox };
+}
+
 /** Load and normalize action inputs from the environment. */
 export function loadConfig(): Config {
   const allowedCommands = parseList(core.getInput("allowed_commands"));
   const deniedCommands = parseList(core.getInput("denied_commands"));
 
-  return {
+  const fallbackRaw = core.getInput("fallback_model") || undefined;
+
+  const fields: ConfigBase = {
     triggerPhrase: core.getInput("trigger_phrase") || "@agent",
     prompt: core.getInput("prompt") || undefined,
+    task: parseTask(core.getInput("task") || undefined),
+    autoReviewOn: parseList(core.getInput("auto_review_on")),
     model: normalizeModel(core.getInput("model") || "claude-sonnet-5").full,
+    fallbackModel: fallbackRaw ? normalizeModel(fallbackRaw).full : undefined,
     baseUrl: core.getInput("base_url") || undefined,
+    allowAutomationActors: parseBool(core.getInput("allow_automation_actors")),
     allowedPermissions: parseList(core.getInput("allowed_permissions") || "write,admin"),
     allowedCommands: allowedCommands.length ? allowedCommands : DEFAULT_ALLOWED_COMMANDS,
     deniedCommands: [...DEFAULT_DENIED_COMMANDS, ...deniedCommands],
@@ -198,6 +261,7 @@ export function loadConfig(): Config {
         "triage_max_failed_attempts",
       ) ?? 3,
     mcpConfig: core.getInput("mcp_config") || "",
+    mcpOptional: parseBool(core.getInput("mcp_optional")),
     harnessProfile: parseHarnessProfile(core.getInput("harness_profile")),
     filesystemPermissions: parseFilesystemPermissions(core.getInput("filesystem_permissions")),
     subagents: parseSubagents(core.getInput("subagents")),
@@ -221,15 +285,27 @@ export function loadConfig(): Config {
       parsePositiveInteger(core.getInput("max_repeated_tool_calls"), "max_repeated_tool_calls") ??
       8,
   };
+  return configWithSandbox(
+    fields,
+    parseShellSandbox({
+      mode: core.getInput("shell_sandbox"),
+      image: core.getInput("shell_sandbox_image"),
+      network: core.getInput("shell_sandbox_network"),
+      mcpNetwork: core.getInput("mcp_sandbox_network"),
+    }),
+  );
 }
 
 /** Resolve the provider API key from input/env. */
 export function resolveProviderApiKey(): string {
-  return inputOrEnv("provider_api_key", [
+  const key = inputOrEnv("provider_api_key", [
     "PROVIDER_API_KEY",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "GOOGLE_API_KEY",
     "OPENROUTER_API_KEY",
   ]);
+  // Mask before any logging / error surfaces can echo env or SDK messages.
+  if (key) core.setSecret(key);
+  return key;
 }

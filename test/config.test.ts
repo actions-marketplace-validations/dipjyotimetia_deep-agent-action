@@ -6,8 +6,9 @@ import {
   parseBool,
   parsePositiveNumber,
   parsePositiveInteger,
+  parseShellSandbox,
 } from "../src/config.js";
-import { DEFAULT_TRIAGE_LABELS } from "../src/modes/triage.js";
+import { DEFAULT_TRIAGE_LABELS } from "../src/modes/triageLabels.js";
 
 describe("normalizeModel", () => {
   test("prefixes a bare claude model with anthropic", () => {
@@ -126,6 +127,40 @@ describe("loadConfig recursion limit", () => {
   });
 });
 
+describe("loadConfig task and fallback model", () => {
+  test("parses a ready-made task and normalizes the fallback model", () => {
+    delete process.env.INPUT_TASK;
+    delete process.env.INPUT_FALLBACK_MODEL;
+    delete process.env.INPUT_ALLOW_AUTOMATION_ACTORS;
+    expect(loadConfig().task).toBeUndefined();
+    expect(loadConfig().fallbackModel).toBeUndefined();
+    expect(loadConfig().allowAutomationActors).toBe(false);
+
+    process.env.INPUT_TASK = "changelog";
+    process.env.INPUT_FALLBACK_MODEL = "openai:gpt-4o-mini";
+    process.env.INPUT_ALLOW_AUTOMATION_ACTORS = "true";
+    try {
+      const config = loadConfig();
+      expect(config.task?.id).toBe("changelog");
+      expect(config.fallbackModel).toBe("openai:gpt-4o-mini");
+      expect(config.allowAutomationActors).toBe(true);
+    } finally {
+      delete process.env.INPUT_TASK;
+      delete process.env.INPUT_FALLBACK_MODEL;
+      delete process.env.INPUT_ALLOW_AUTOMATION_ACTORS;
+    }
+  });
+
+  test("rejects an unknown task id", () => {
+    process.env.INPUT_TASK = "not-a-real-task";
+    try {
+      expect(() => loadConfig()).toThrow(/Unknown task/);
+    } finally {
+      delete process.env.INPUT_TASK;
+    }
+  });
+});
+
 describe("loadConfig v2 landing defaults", () => {
   test("approval-gates landing and keeps the immutable protected-path floor", () => {
     delete process.env.INPUT_REQUIRE_PUSH_APPROVAL;
@@ -240,5 +275,58 @@ describe("loadConfig deepagents policy", () => {
     } finally {
       delete process.env.INPUT_SUBAGENTS;
     }
+  });
+});
+
+describe("parseShellSandbox", () => {
+  test("defaults to auto, with no shell network and MCP network available", () => {
+    expect(parseShellSandbox({})).toEqual({
+      shellSandbox: "auto",
+      shellSandboxImage: undefined,
+      shellSandboxNetwork: "none",
+      mcpSandboxNetwork: "bridge",
+    });
+  });
+
+  test("setting an image is enough to turn the sandbox on", () => {
+    expect(parseShellSandbox({ image: "node:22@sha256:abc" }).shellSandbox).toBe("docker");
+    expect(parseShellSandbox({ mode: "auto", image: "node:22" }).shellSandbox).toBe("docker");
+  });
+
+  test("an explicit none wins over an image", () => {
+    expect(parseShellSandbox({ mode: "none", image: "node:22" }).shellSandbox).toBe("none");
+  });
+
+  test("accepts a full docker configuration", () => {
+    expect(
+      parseShellSandbox({
+        mode: "docker",
+        image: "node:22@sha256:abc",
+        network: "bridge",
+        mcpNetwork: "none",
+      }),
+    ).toEqual({
+      shellSandbox: "docker",
+      shellSandboxImage: "node:22@sha256:abc",
+      shellSandboxNetwork: "bridge",
+      mcpSandboxNetwork: "none",
+    });
+  });
+
+  test("fails loudly rather than silently running unsandboxed", () => {
+    expect(() => parseShellSandbox({ mode: "dockr" })).toThrow("shell_sandbox");
+    expect(() => parseShellSandbox({ mode: "docker" })).toThrow("shell_sandbox_image");
+    expect(() => parseShellSandbox({ image: "a", network: "host" })).toThrow(
+      "shell_sandbox_network",
+    );
+    expect(() => parseShellSandbox({ image: "a", mcpNetwork: "host" })).toThrow(
+      "mcp_sandbox_network",
+    );
+  });
+
+  test("rejects an image reference that could be read as a docker flag", () => {
+    expect(() => parseShellSandbox({ mode: "docker", image: "--privileged" })).toThrow(
+      "not a valid image",
+    );
   });
 });

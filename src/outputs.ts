@@ -24,15 +24,36 @@ export function buildFailureRecord(error: string, model: string): RunRecord {
   };
 }
 
+/** Build the discrete Action outputs consumers can wire into later steps. */
+export function buildActionOutputs(record: RunRecord): Record<string, string> {
+  return {
+    status: record.status,
+    mode: record.mode,
+    task: record.task ?? "",
+    pr_url: record.prUrl ?? "",
+    branch: record.branch ?? "",
+    commit_sha: record.commitSha ?? "",
+    summary: record.summary ?? "",
+    files_changed: record.filesChanged.join("\n"),
+    files_changed_count: String(record.filesChanged.length),
+    cost_usd: record.costUsd != null ? String(record.costUsd) : "",
+    tokens_input: record.tokens ? String(record.tokens.input) : "",
+    tokens_output: record.tokens ? String(record.tokens.output) : "",
+    findings_count: String(record.findings?.length ?? 0),
+    findings_json: JSON.stringify(record.findings ?? []),
+    budget_stopped: record.stopReason === "budget" ? "true" : "false",
+    timed_out: record.stopReason === "timeout" ? "true" : "false",
+    stalled: record.stopReason === "stalled" ? "true" : "false",
+    cancelled: record.stopReason === "cancelled" ? "true" : "false",
+    result_json: JSON.stringify(record),
+  };
+}
+
 /** Emit Action outputs, a run summary, and the retained audit record file. */
 export async function emitOutputs(record: RunRecord): Promise<void> {
-  core.setOutput("status", record.status);
-  core.setOutput("pr_url", record.prUrl ?? "");
-  core.setOutput("branch", record.branch ?? "");
-  core.setOutput("budget_stopped", record.stopReason === "budget" ? "true" : "false");
-  core.setOutput("timed_out", record.stopReason === "timeout" ? "true" : "false");
-  core.setOutput("stalled", record.stopReason === "stalled" ? "true" : "false");
-  core.setOutput("result_json", JSON.stringify(record));
+  for (const [name, value] of Object.entries(buildActionOutputs(record))) {
+    core.setOutput(name, value);
+  }
 
   await writeSummary(record);
   writeAuditRecord(record);
@@ -40,31 +61,31 @@ export async function emitOutputs(record: RunRecord): Promise<void> {
 
 async function writeSummary(record: RunRecord): Promise<void> {
   try {
-    const s = core.summary.addRaw(`## Deep Agent — ${record.status}\n`, true);
+    const s = core.summary.addHeading(`Deep Agent — ${record.status}`, 2);
     if (record.instruction) s.addRaw(`**Request:** ${record.instruction}\n`, true);
     s.addRaw(`**Model:** \`${record.model}\`\n`, true);
     if (record.plan.length) {
-      s.addRaw("**Plan**\n", true);
-      for (const t of record.plan) {
-        s.addRaw(`- ${t.status === "completed" ? "[x]" : "[ ]"} ${t.content}\n`, true);
-      }
+      s.addHeading("Plan", 3);
+      s.addList(record.plan.map((t) => `${t.status === "completed" ? "[x]" : "[ ]"} ${t.content}`));
     }
     if (record.filesChanged.length) {
       s.addRaw(`**Files changed:** ${record.filesChanged.length}\n`, true);
     }
-    if (record.prUrl) s.addRaw(`**Pull request:** ${record.prUrl}\n`, true);
+    if (record.prUrl) s.addLink("Pull request", record.prUrl);
     if (record.tokens && (record.tokens.input || record.tokens.output)) {
       const cost = record.costUsd != null ? ` (~$${record.costUsd.toFixed(4)})` : "";
+      const cached = record.tokens.cacheRead ? ` (${record.tokens.cacheRead} from cache)` : "";
       s.addRaw(
-        `**Tokens:** ${record.tokens.input} in / ${record.tokens.output} out${cost}\n`,
+        `**Tokens:** ${record.tokens.input} in${cached} / ${record.tokens.output} out${cost}\n`,
         true,
       );
     }
     if (record.stopReason) {
-      s.addRaw(
-        `**Stopped early:** at the configured ${STOP_LABELS[record.stopReason]}; partial work opened for review.\n`,
-        true,
-      );
+      const why =
+        record.stopReason === "cancelled"
+          ? "the workflow run was cancelled"
+          : `at the configured ${STOP_LABELS[record.stopReason]}`;
+      s.addRaw(`**Stopped early:** ${why}; partial work opened for review.\n`, true);
     }
     if (record.stopDetail) s.addRaw(`**Stop detail:** ${record.stopDetail}\n`, true);
     if (record.error) s.addRaw(`**Error:** ${record.error}\n`, true);

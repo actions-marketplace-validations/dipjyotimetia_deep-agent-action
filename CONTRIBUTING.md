@@ -4,7 +4,7 @@ Thanks for your interest in improving Deep Agent Action! This guide covers the d
 
 ## Prerequisites
 
-- [Bun](https://bun.sh) **1.3.14** (the version the action pins). Install with `curl -fsSL https://bun.sh/install | bash`.
+- [Bun](https://bun.sh) **1.5.0** (the version [`action.yml`](action.yml) pins; CI and E2E use the same one). Install with `curl -fsSL https://bun.sh/install | bash`.
 - A GitHub account. For end-to-end testing, a sandbox repo where you can run the action.
 
 There is **no build/bundle step** — the action runs `src/index.ts` directly via `bun run`. You won't find or commit a `dist/` bundle.
@@ -22,13 +22,24 @@ bun install
 Run these before opening a PR — CI runs the same checks ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 ```bash
-bun run typecheck     # tsc --noEmit
+bun run typecheck     # bun check
+bun run lint          # bun lint, type-aware (.oxlintrc.json)
 bun test              # unit tests (test/*.test.ts)
-bun run format:check  # prettier --check
+bun run format:check  # bun fmt --check
 bun run smoke         # loads every provider package to catch bundling/import errors
 ```
 
+Or run them all at once, cheapest first, stopping at the first failure:
+
+```bash
+bun run verify            # everything above, plus the REVIEW.md items your diff triggers
+bun run verify --quick    # inner loop: only tests related to the changed files
+bun run checklist         # print the triggered REVIEW.md items in full
+```
+
 Auto-fix formatting with `bun run format`.
+
+[`REVIEW.md`](REVIEW.md) is the reviewer's guide: a reliability checklist where each item has a diff-readable trigger, a check, and the reason it exists. Reviewers (human or agent) work through only the items a change triggers. Coding agents get the same procedure as the [`verify` skill](.claude/skills/verify/SKILL.md), backed by hooks in [`.claude/settings.json`](.claude/settings.json).
 
 The **smoke** check (`DEEP_AGENT_SMOKE=1 bun run src/index.ts`) instantiates all provider models and exits. It catches import/packaging issues that the source-run tests miss, so run it after touching dependencies or [`src/agent/model.ts`](src/agent/model.ts).
 
@@ -41,41 +52,51 @@ The **smoke** check (`DEEP_AGENT_SMOKE=1 bun run src/index.ts`) instantiates all
 ```
 action.yml                 # Action metadata: inputs, outputs, composite run steps
 src/
-  index.ts                 # Entry point: route event → authorize → run → land result
+  index.ts                 # Entry point: route event → authorize → hand off to a flow
+  flows/
+    implement.ts           # Edit files, then land them
+    review.ts              # Review a PR and post findings
+    shared.ts              # Streaming, comment mirroring, landing order
+  smoke.ts                 # Constructs every provider model without network calls
   config.ts                # Parse/normalize inputs; default allow/deny lists
   config/repoConfig.ts     # Optional .github/deep-agent.yml loader
   outputs.ts               # Action outputs, job summary, audit artifact
   types.ts                 # Shared types
+  errors.ts                # Message text from anything thrown
   agent/
     model.ts               # Multi-provider model factory  ← add providers here
     createAgent.ts         # Assemble the Deep Agent (memory/skills + policy + guardrails + tools)
-    policy.ts              # Deepagents sources, profile, permission, and HITL policy validation
+    policy.ts              # Deepagents sources, profile, and the permission floor
     prompt.ts              # System/user prompts (implement & review)
     stream.ts              # Run the agent, mirror progress to the comment
     shellGuard.ts          # Shared backend command allow/deny enforcement and audit
-    env.ts                 # Secret-free shell environment allow-list
+    shellExec.ts           # Runs approved commands: local process groups or Docker
+    env.ts                 # Shell environment allow-list
     mcp.ts                 # Load MCP servers
     cost.ts                # Token → USD estimate
   github/
     context.ts             # Parse the event payload
     client.ts / auth.ts    # Octokit client + token / GitHub App auth
     comments.ts            # Sticky tracking comment
-    review.ts              # PR review flow
-    ops.ts                 # git operations: branch, commit, push, open PR
+    review.ts              # Review schema, suggestions, and posting
+    ops.ts                 # Hardened git: trust restore, commit, push, open PR
     fork.ts                # Fork-PR gating
     validation/            # trigger / actor / permission checks
   modes/detector.ts        # Route event → agent | review | noop
-test/                      # One *.test.ts per module
+test/                      # One *.test.ts per module, plus agentContract (real deepagents graph)
+evals/                     # Model evals: fixture cases, graders, `bun run eval` runner
 examples/                  # Consumer workflows
-docs/                      # Configuration, providers, security, troubleshooting
+docs/                      # Configuration, providers, security, troubleshooting, recipes
 scripts/e2e/               # Live E2E harness helpers (result validator)
+scripts/dev/               # Local verification: `bun run verify`, checklist, Claude Code hooks
+REVIEW.md                  # Diff-triggered reliability checklist for reviewers
 ```
 
 ## Testing
 
-Two layers:
+Three layers:
 
-**Unit tests** (`bun test`) — fast, deterministic, no network. They cover the pure logic module by module: routing, trigger parsing, permission/actor/fork gating, cost estimation, comment rendering, and the E2E harness helpers in `scripts/e2e/`. These run in [CI](.github/workflows/ci.yml) on every push. Run a subset with `bun test test/<file>.test.ts`.
+**Unit tests** (`bun test`) — fast, deterministic, no network. They cover the pure logic module by module: routing, trigger parsing, permission/actor/fork gating, cost estimation, comment rendering, and the E2E harness helpers in `scripts/e2e/`. `test/agentContract.test.ts` drives the real deepagents graph with a scripted model, so upstream behavior changes fail here. These run in [CI](.github/workflows/ci.yml) on every push. Run a subset with `bun test test/<file>.test.ts`. To include the live Docker sandbox tests, set `DEEP_AGENT_DOCKER_TEST_IMAGE=alpine:3.25` and `DEEP_AGENT_DOCKER_TEST_NODE_IMAGE=node:24-alpine` with a Docker daemon running.
 
 **Live E2E** ([`.github/workflows/e2e.yml`](.github/workflows/e2e.yml)) — runs the action _as shipped_ against this repository with a real model and the real GitHub API, then cleans up. It's the only layer that exercises the full `src/index.ts` orchestration end to end. Jobs:
 
@@ -108,6 +129,8 @@ Two things to know before running it:
 
 How to run: **Actions → E2E Live Events Orchestrator → Run workflow**.
 
+**Evals** ([`evals/`](evals/README.md)): the tests above check that the machinery works; evals measure how well a model does the job through it. `bun run eval` runs each case's fixture repository through the real agent assembly with a live model and grades the outcome; it costs money, so it never runs on its own (use **Actions → Evals → Run workflow** or run it locally). Offline, `test/evals.test.ts` replays each case's reference and negative trajectories with a scripted model, so the graders themselves are checked in every `bun test`. When the agent gets something wrong in the field, add it as a case.
+
 ## Making changes
 
 ### Add a model provider
@@ -120,17 +143,18 @@ How to run: **Actions → E2E Live Events Orchestrator → Run workflow**.
 
 ### Change inputs
 
-Inputs are declared in [`action.yml`](action.yml) and parsed in [`src/config.ts`](src/config.ts) (`loadConfig`). Keep the three in sync: `action.yml`, `loadConfig`, and the docs tables in `README.md` / `docs/configuration.md`. Deepagents policy inputs also have repository-default parsing in [`src/config/repoConfig.ts`](src/config/repoConfig.ts) and security-floor tests.
+Inputs are declared in [`action.yml`](action.yml) and parsed in [`src/config.ts`](src/config.ts) (`loadConfig`). Keep the three in sync: `action.yml`, `loadConfig`, and the docs tables in `README.md` / `docs/configuration.md`. Execution policy is workflow-owned: [`src/config/repoConfig.ts`](src/config/repoConfig.ts) supports only `system_prompt`.
 
 ### Add a test
 
-Tests use Bun's runner and live in `test/`, one file per module. Prefer pure, unit-testable functions (see how `normalizeModel`, `isPermitted`, `checkContainsTrigger`, and `estimateCostUsd` are tested).
+Tests use Bun's runner and live in `test/`, one file per module. Prefer pure, unit-testable functions (see how `normalizeModel`, `isPermitted`, `checkContainsTrigger`, and `estimateCostUsd` are tested). When a function has an invariant (round-trip encoding, a bound, idempotency, a guard that must never pass some input), add a property to [`test/properties.test.ts`](test/properties.test.ts); fast-check then searches for the counterexample instead of you guessing it. Write the test so it fails against the unfixed code first.
 
 ## Pull requests
 
-- Keep changes focused; match the existing code style (Prettier-enforced).
+- Keep changes focused; match the existing code style (enforced by `bun fmt`).
 - Update docs and `action.yml` alongside behavior changes.
-- Ensure `typecheck`, `test`, `format:check`, and `smoke` all pass.
+- Ensure `bun run verify` passes (`typecheck`, `lint`, `test`, `format:check`, and `smoke`), and confirm the `REVIEW.md` items it lists.
+- Keep changes to the verification layer (`REVIEW.md`, `scripts/dev/`, `.claude/`, `test/properties.test.ts`, CI) in their own PR.
 - Describe what changed and how you tested it (the PR template prompts for this).
 
 ## Reporting bugs & requesting features
